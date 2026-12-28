@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^1.13.8",
+    "@vercel/functions": "^4.0.8",
     "firebase-admin": "^14.7.0",
     "hono": "^4.7.2",
     "lucide-react": "^0.475.0",

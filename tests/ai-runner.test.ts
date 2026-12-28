@@ -1,12 +1,20 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createApp } from '../server/app.js';
+import { openStore } from '../server/db/database.js';
 import {
   buildAgyArgs,
   buildCodexArgs,
   buildExtractJobFromTextPrompt,
+  buildHttpChatRequest,
   buildIteratePrompt,
   buildSanitizedEnv,
+  discoverAiClis,
   ModelUnavailableError,
   parseJsonOutput,
+  redactSecrets,
   runStructuredAi,
   setMockAiRunner,
   UNTRUSTED_CLOSE_TAG,
@@ -268,5 +276,206 @@ describe('AI CLI runner, sandboxing & prompt-injection isolation', () => {
     expect(result.data.meta).toEqual({ edition: 'BA' });
     expect(result.data.slideOrder).toEqual(['cover', 'closing']);
     expect(result.data.slides).toEqual({ cover: { tagline: 'Systems & Product' } });
+  });
+
+  it('builds and executes cloud HTTP requests for vercel-gateway (OIDC), gemini, and openai with vision base64 & secret redaction', async () => {
+    const origFetch = globalThis.fetch;
+    const origEnv = {
+      AI_GATEWAY_API_KEY: process.env.AI_GATEWAY_API_KEY,
+      VERCEL_OIDC_TOKEN: process.env.VERCEL_OIDC_TOKEN,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      GOOGLE_API_KEY: process.env.GOOGLE_API_KEY,
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+    };
+    delete process.env.AI_GATEWAY_API_KEY;
+    delete process.env.VERCEL_OIDC_TOKEN;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GOOGLE_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-cloud-img-'));
+    const imgPath = path.join(tmpDir, 'shot.png');
+    fs.writeFileSync(imgPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+
+    try {
+      // Reasoning model omits temperature & attaches data:image/png;base64 part
+      const o4Req = buildHttpChatRequest({
+        cli: 'openai',
+        modelId: 'o4-mini',
+        endpoint: 'https://api.openai.com/v1/chat/completions',
+        token: 'sk-test-secret',
+        prompt: 'Extract job from image',
+        schemaJson: { type: 'object' },
+        schemaName: 'ExtractedJob',
+        imagePaths: [imgPath],
+      });
+      expect(o4Req.body.temperature).toBeUndefined();
+      const userContent = (o4Req.body.messages as Array<{ role: string; content: unknown }>)[1].content as Array<{
+        type: string;
+        image_url?: { url: string };
+      }>;
+      expect(userContent[1].type).toBe('image_url');
+      expect(userContent[1].image_url?.url.startsWith('data:image/png;base64,')).toBe(true);
+
+      // Secret redaction
+      expect(redactSecrets('bad key sk-top-secret-value here', ['sk-top-secret-value'])).not.toContain(
+        'sk-top-secret-value'
+      );
+
+      // Mock fetch across all 3 cloud providers
+      const seenCalls: Array<{ url: string; auth: string | null; model: string }> = [];
+      const validJobJson = JSON.stringify({
+        status: 'ok',
+        role_title: 'Product Analyst',
+        company_name: 'Cloud Corp',
+        location: 'Remote',
+        employment_type: 'Full-time',
+        description: 'SQL and analytics.',
+        responsibilities: ['Analyze data'],
+        requirements: ['SQL'],
+        skills: ['SQL'],
+        language: 'en',
+        source_url: 'https://example.com/job',
+        named_contacts: [],
+        error_reason: null,
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/v1/models') || url.includes('/v1beta/models')) {
+          return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        }
+        const headers = new Headers(init?.headers);
+        const body = JSON.parse(String(init?.body ?? '{}')) as { model: string };
+        seenCalls.push({ url, auth: headers.get('authorization'), model: body.model });
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: validJobJson } }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      // 1. vercel-gateway with OIDC token
+      const gw = await runStructuredAi({
+        stage: 'extract_research',
+        cli: 'vercel-gateway',
+        model: 'google/gemini-2.5-flash',
+        prompt: 'Extract',
+        schema: ExtractedJobSchema,
+        schemaName: 'ExtractedJob',
+        oidcToken: 'oidc-test-token',
+        imagePaths: [imgPath],
+      });
+      expect(gw.data.company_name).toBe('Cloud Corp');
+
+      // 2. gemini with Settings API key
+      const gem = await runStructuredAi({
+        stage: 'extract_research',
+        cli: 'gemini',
+        model: 'gemini-2.5-flash',
+        prompt: 'Extract',
+        schema: ExtractedJobSchema,
+        schemaName: 'ExtractedJob',
+        apiKeys: { vercel_gateway_key: '', gemini_api_key: 'gem-key-123', openai_api_key: '' },
+      });
+      expect(gem.data.role_title).toBe('Product Analyst');
+
+      // 3. openai with Settings API key
+      const oa = await runStructuredAi({
+        stage: 'extract_research',
+        cli: 'openai',
+        model: 'gpt-4.1',
+        prompt: 'Extract',
+        schema: ExtractedJobSchema,
+        schemaName: 'ExtractedJob',
+        apiKeys: { vercel_gateway_key: '', gemini_api_key: '', openai_api_key: 'oa-key-456' },
+      });
+      expect(oa.data.role_title).toBe('Product Analyst');
+
+      expect(seenCalls).toEqual([
+        {
+          url: 'https://ai-gateway.vercel.sh/v1/chat/completions',
+          auth: 'Bearer oidc-test-token',
+          model: 'google/gemini-2.5-flash',
+        },
+        {
+          url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+          auth: 'Bearer gem-key-123',
+          model: 'gemini-2.5-flash',
+        },
+        {
+          url: 'https://api.openai.com/v1/chat/completions',
+          auth: 'Bearer oa-key-456',
+          model: 'gpt-4.1',
+        },
+      ]);
+
+      // Missing credentials MUST throw ModelUnavailableError with NO silent fallback
+      await expect(
+        runStructuredAi({
+          stage: 'extract_research',
+          cli: 'openai',
+          model: 'gpt-4.1',
+          prompt: 'Should fail without key',
+          schema: ExtractedJobSchema,
+          schemaName: 'ExtractedJob',
+        })
+      ).rejects.toThrow(ModelUnavailableError);
+    } finally {
+      globalThis.fetch = origFetch;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      for (const [k, v] of Object.entries(origEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
+  it('discoverAiClis exposes all 5 providers and all models (not just Astra)', async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch;
+    try {
+      const discovery = await discoverAiClis(true, { oidcToken: 'oidc-demo' });
+      const cliNames = discovery.clis.map((c) => c.cli);
+      expect(cliNames).toEqual(
+        expect.arrayContaining(['codex', 'agy', 'vercel-gateway', 'gemini', 'openai'])
+      );
+      const gw = discovery.clis.find((c) => c.cli === 'vercel-gateway')!;
+      expect(gw.installed).toBe(true);
+      expect(gw.models.length).toBeGreaterThanOrEqual(5);
+      expect(gw.models.some((m) => m.id.includes('gemini'))).toBe(true);
+      expect(gw.models.some((m) => m.id.includes('gpt'))).toBe(true);
+      expect(gw.models.some((m) => m.id.includes('claude'))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }, 20_000);
+
+  it('GET /api/events returns immediate event: mode poll signal when VERCEL=1', async () => {
+    const origVercel = process.env.VERCEL;
+    process.env.VERCEL = '1';
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jh-vercel-sse-'));
+    const store = openStore({ driver: 'local', rootDir: tmpDir });
+
+    try {
+      const { app } = await createApp({ store, serveStaticFiles: false });
+      const setupRes = await app.request('/api/auth/setup', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'verceluser', password: 'password123' }),
+      });
+      const cookie = setupRes.headers.get('set-cookie')!.split(';')[0]!;
+
+      const sseRes = await app.request('/api/events', { headers: { cookie } });
+      expect(sseRes.status).toBe(200);
+      expect(sseRes.headers.get('content-type')).toContain('text/event-stream');
+      const body = await sseRes.text();
+      expect(body).toContain('event: mode');
+      expect(body).toContain('{"mode":"poll"}');
+    } finally {
+      await store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      if (origVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = origVercel;
+    }
   });
 });

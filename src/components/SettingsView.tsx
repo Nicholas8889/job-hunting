@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Download, LogOut, RefreshCw, Save, Send, X } from 'lucide-react';
+import { Download, LogOut, RefreshCw, Save, Send, X, Zap } from 'lucide-react';
 import type {
+  AiApiKeys,
   AiCli,
   AiDiscoveryResult,
   AiStage,
@@ -9,6 +10,13 @@ import type {
   MasterDocuments,
   TailoredCv,
 } from '@shared/types';
+import { DEFAULT_VERCEL_AI_STAGES } from '@shared/schemas';
+import {
+  AI_PROVIDER_ORDER,
+  formatModelOptionLabel,
+  formatProviderLabel,
+  pickPreferredModelValue,
+} from '../lib/aiProviders';
 import { api } from '../lib/api';
 import { triggerDownload } from '../lib/format';
 import { CvEditor } from './editors/CvEditor';
@@ -156,9 +164,18 @@ export function SettingsView({
         contact_preferences: settingsDraft.contact_preferences,
         smtp: settingsDraft.smtp,
         ai_stages: settingsDraft.ai_stages,
+        ai_api_keys: settingsDraft.ai_api_keys,
       });
       setSettingsDraft(updated);
       onSettingsSaved(updated);
+      // Auto-refresh discovery so saved cloud API keys immediately flip providers to Tersedia
+      try {
+        const refreshed = await api.discoverAi(true);
+        setDiscovery(refreshed);
+        onDiscoveryRefreshed(refreshed);
+      } catch {
+        // ignore discovery error; settings are already saved
+      }
       onNotify('Pengaturan disimpan.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.', 'error');
@@ -187,12 +204,14 @@ export function SettingsView({
   const updateAiStage = (stage: AiStage, cli: AiCli, model?: string) => {
     if (!settingsDraft) return;
     const cliInfo = discovery?.clis.find((c) => c.cli === cli);
+    const chosen =
+      cliInfo?.models.find((m) => m.available && m.is_default) ??
+      cliInfo?.models.find((m) => m.is_default) ??
+      cliInfo?.models.find((m) => m.available) ??
+      cliInfo?.models[0];
     const nextModel =
       model ??
-      cliInfo?.models.find((m) => m.available && m.is_default)?.label ??
-      cliInfo?.models.find((m) => m.available)?.label ??
-      cliInfo?.models[0]?.label ??
-      settingsDraft.ai_stages[stage].model;
+      (chosen ? pickPreferredModelValue(chosen) : settingsDraft.ai_stages[stage].model);
     setSettingsDraft({
       ...settingsDraft,
       ai_stages: {
@@ -200,6 +219,31 @@ export function SettingsView({
         [stage]: { cli, model: nextModel },
       },
     });
+  };
+
+  const updateApiKey = (field: keyof AiApiKeys, value: string) => {
+    if (!settingsDraft) return;
+    const current = settingsDraft.ai_api_keys ?? {
+      vercel_gateway_key: '',
+      gemini_api_key: '',
+      openai_api_key: '',
+    };
+    setSettingsDraft({
+      ...settingsDraft,
+      ai_api_keys: {
+        ...current,
+        [field]: value,
+      },
+    });
+  };
+
+  const applyVercelGatewayAllStages = () => {
+    if (!settingsDraft) return;
+    setSettingsDraft({
+      ...settingsDraft,
+      ai_stages: { ...DEFAULT_VERCEL_AI_STAGES },
+    });
+    onNotify('Semua 6 tahap diubah ke Vercel AI Gateway. Klik Simpan Pengaturan untuk menyimpan.', 'info');
   };
 
   return (
@@ -362,46 +406,121 @@ export function SettingsView({
           {activeTab === 'ai' && settingsDraft && (
             <>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-                <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
-                  CLI &amp; model default per tahap. Jika model tidak tersedia saat dijalankan, sistem akan meminta Anda memilih model lain (tanpa fallback diam-diam).
+                <div style={{ fontSize: 13, color: 'var(--ink-secondary)', maxWidth: 520 }}>
+                  Pilih provider &amp; model untuk tiap tahap (cloud HTTP API maupun CLI lokal). Semua model terbuka tanpa fallback diam-diam.
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  disabled={refreshingDiscovery}
-                  onClick={handleRefreshDiscovery}
-                >
-                  <RefreshCw size={13} className={refreshingDiscovery ? 'animate-spin-slow' : ''} />{' '}
-                  Pindai ulang CLI
-                </button>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={applyVercelGatewayAllStages}
+                  >
+                    <Zap size={13} /> Pakai Vercel AI Gateway untuk semua tahap
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={refreshingDiscovery}
+                    onClick={handleRefreshDiscovery}
+                  >
+                    <RefreshCw size={13} className={refreshingDiscovery ? 'animate-spin-slow' : ''} />{' '}
+                    Pindai ulang model
+                  </button>
+                </div>
               </div>
 
-              {/* Local CLI Status Row */}
-              {discovery && (
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                  {discovery.clis.map((cli) => (
-                    <div key={cli.cli} className="section-box">
-                      <div className="section-box-body" style={{ padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div>
-                          <div style={{ fontWeight: 600 }}>
-                            {cli.cli === 'agy' ? 'Antigravity · agy -p' : 'Codex · codex exec'}
-                          </div>
-                          <div className="font-mono-meta" style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
-                            {cli.installed ? `${cli.version || 'Terpasang'} · ${cli.models.filter((m) => m.available).length} model` : cli.error || 'Tidak terpasang'}
-                          </div>
-                        </div>
-                        <span
-                          style={{
-                            fontSize: 12,
-                            fontWeight: 600,
-                            color: cli.installed ? 'var(--green)' : 'var(--coral)',
-                          }}
-                        >
-                          {cli.installed ? 'Tersedia' : 'Tidak ada'}
-                        </span>
-                      </div>
+              {/* Cloud API Keys */}
+              <div className="section-box">
+                <div className="section-box-header">
+                  <span className="section-box-title">Cloud API Keys (Opsional)</span>
+                  <span style={{ fontSize: 11.5, color: 'var(--ink-muted)' }}>
+                    Simpan pengaturan untuk langsung memperbarui status ketersediaan model
+                  </span>
+                </div>
+                <div
+                  className="section-box-body"
+                  style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}
+                >
+                  <div>
+                    <label className="field-label">Vercel AI Gateway Key</label>
+                    <input
+                      type="password"
+                      className="field-input font-mono-meta"
+                      placeholder="vck_..."
+                      value={settingsDraft.ai_api_keys?.vercel_gateway_key ?? ''}
+                      onChange={(e) => updateApiKey('vercel_gateway_key', e.target.value)}
+                    />
+                    <div style={{ fontSize: 11, color: 'var(--ink-muted)', marginTop: 4 }}>
+                      Opsional di Vercel, otomatis pakai OIDC bila tersedia.
                     </div>
-                  ))}
+                  </div>
+                  <div>
+                    <label className="field-label">Google Gemini API Key</label>
+                    <input
+                      type="password"
+                      className="field-input font-mono-meta"
+                      placeholder="AIza..."
+                      value={settingsDraft.ai_api_keys?.gemini_api_key ?? ''}
+                      onChange={(e) => updateApiKey('gemini_api_key', e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="field-label">OpenAI API Key</label>
+                    <input
+                      type="password"
+                      className="field-input font-mono-meta"
+                      placeholder="sk-..."
+                      value={settingsDraft.ai_api_keys?.openai_api_key ?? ''}
+                      onChange={(e) => updateApiKey('openai_api_key', e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Provider Status Cards (ALL 5 providers) */}
+              {discovery && (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                  {AI_PROVIDER_ORDER.map((cliKey) => {
+                    const cli = discovery.clis.find((c) => c.cli === cliKey);
+                    if (!cli) return null;
+                    const availableCount = cli.models.filter((m) => m.available).length;
+                    return (
+                      <div key={cli.cli} className="section-box">
+                        <div className="section-box-body" style={{ padding: '10px 14px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontWeight: 600, fontSize: 12.5 }}>
+                              {formatProviderLabel(cli.cli)}
+                            </div>
+                            <div
+                              className="font-mono-meta"
+                              style={{
+                                fontSize: 11,
+                                color: 'var(--ink-muted)',
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                              title={cli.installed ? cli.version || '' : cli.error || ''}
+                            >
+                              {cli.installed
+                                ? `${cli.version || 'Aktif'} · ${availableCount || cli.models.length} model`
+                                : cli.error || 'Tidak tersedia'}
+                            </div>
+                          </div>
+                          <span
+                            style={{
+                              fontSize: 11.5,
+                              fontWeight: 600,
+                              color: cli.installed ? 'var(--green)' : 'var(--coral)',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            {cli.installed ? 'Tersedia' : 'Tidak ada'}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
 
@@ -411,8 +530,8 @@ export function SettingsView({
                   <thead>
                     <tr style={{ background: 'var(--bg-subtle)', borderBottom: '1px solid var(--border-grid)' }}>
                       <th style={{ padding: '9px 14px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.05em' }}>Tahap</th>
-                      <th style={{ padding: '9px 14px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.05em', width: 170 }}>CLI Default</th>
-                      <th style={{ padding: '9px 14px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.05em', width: 260 }}>Model</th>
+                      <th style={{ padding: '9px 14px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.05em', width: 200 }}>Provider Default</th>
+                      <th style={{ padding: '9px 14px', textAlign: 'left', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.05em', width: 300 }}>Model</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -420,6 +539,9 @@ export function SettingsView({
                       const cfg = settingsDraft.ai_stages[stage.key];
                       const cliInfo = discovery?.clis.find((c) => c.cli === cfg.cli);
                       const models = cliInfo?.models ?? [];
+                      const matchesCurrent = models.some(
+                        (m) => m.id === cfg.model || m.label === cfg.model
+                      );
                       return (
                         <tr
                           key={stage.key}
@@ -438,8 +560,11 @@ export function SettingsView({
                               value={cfg.cli}
                               onChange={(e) => updateAiStage(stage.key, e.target.value as AiCli)}
                             >
-                              <option value="codex">Codex</option>
-                              <option value="agy">Antigravity</option>
+                              {AI_PROVIDER_ORDER.map((cliKey) => (
+                                <option key={cliKey} value={cliKey}>
+                                  {formatProviderLabel(cliKey)}
+                                </option>
+                              ))}
                             </select>
                           </td>
                           <td style={{ padding: '10px 14px' }}>
@@ -448,13 +573,12 @@ export function SettingsView({
                               value={cfg.model}
                               onChange={(e) => updateAiStage(stage.key, cfg.cli, e.target.value)}
                             >
-                              {!models.some((m) => m.label === cfg.model || m.id === cfg.model) && (
+                              {!matchesCurrent && (
                                 <option value={cfg.model}>{cfg.model}</option>
                               )}
                               {models.map((m) => (
-                                <option key={m.id} value={m.label}>
-                                  {m.label}
-                                  {m.available ? '' : ' (tidak tersedia)'}
+                                <option key={m.id} value={pickPreferredModelValue(m)}>
+                                  {formatModelOptionLabel(m)}
                                 </option>
                               ))}
                             </select>

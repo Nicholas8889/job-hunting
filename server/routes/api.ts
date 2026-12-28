@@ -3,6 +3,7 @@ import path from 'node:path';
 import { Hono } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { cors } from 'hono/cors';
+import { waitUntil } from '@vercel/functions';
 import type {
   AiEngineModule,
   AiPipelineCallbacks,
@@ -16,6 +17,7 @@ import type {
   TailoredCv,
 } from '../../shared/types.js';
 import {
+  AiStageConfigSchema,
   ApplySelectedRequestSchema,
   AuthLoginRequestSchema,
   AuthSetupRequestSchema,
@@ -146,9 +148,16 @@ export function createApiApp(deps: ApiDependencies): Hono {
         }
       });
     appQueues.set(appId, next);
+    if (process.env.VERCEL) {
+      try {
+        waitUntil(next);
+      } catch {
+        // Fallback safely when running outside Vercel request lifecycle (e.g. unit tests)
+      }
+    }
   }
 
-  async function buildAiContext(appId: string): Promise<AiPipelineContext> {
+  async function buildAiContext(appId: string, oidcToken?: string): Promise<AiPipelineContext> {
     const application = await repo.getApplication(appId);
     if (!application) throw new Error('Application not found');
 
@@ -225,6 +234,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
       application,
       masterSnapshot,
       settings,
+      oidcToken: oidcToken || undefined,
       latestCv,
       latestPortfolio,
       latestIterateRun: runs[0] ?? null,
@@ -339,6 +349,18 @@ export function createApiApp(deps: ApiDependencies): Hono {
    * ------------------------------------------------------------------------ */
 
   app.get('/api/events', (c) => {
+    // Vercel serverless functions time out on long-lived SSE streams; signal polling mode immediately
+    if (process.env.VERCEL) {
+      return new Response('event: mode\ndata: {"mode":"poll"}\n\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'close',
+        },
+      });
+    }
+
     return streamSSE(c, async (stream) => {
       await stream.writeSSE({
         event: 'connected',
@@ -392,6 +414,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   app.post('/api/applications', async (c) => {
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const contentType = c.req.header('content-type') ?? '';
     let sourceType: 'link' | 'screenshot' = 'link';
     let sourceUrl = '';
@@ -420,9 +443,9 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
       if (typeof rawOverride === 'string' && rawOverride.trim()) {
         try {
-          const parsed = JSON.parse(rawOverride) as { cli?: string; model?: string };
-          if ((parsed.cli === 'codex' || parsed.cli === 'agy') && parsed.model) {
-            aiOverride = { cli: parsed.cli, model: parsed.model };
+          const parsed = AiStageConfigSchema.safeParse(JSON.parse(rawOverride));
+          if (parsed.success) {
+            aiOverride = parsed.data;
           }
         } catch {
           return c.json({ error: 'Invalid ai_override JSON' }, 400);
@@ -481,7 +504,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     sseHub.emit('application:created', initialRunning, initialRunning.id);
 
     enqueueAppJob(initialRunning.id, 'extract_research', async () => {
-      const ctx = await buildAiContext(initialRunning.id);
+      const ctx = await buildAiContext(initialRunning.id, oidcToken);
       await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
     });
 
@@ -503,6 +526,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
   // Upload replacement screenshot (e.g. login_wall recovery on the same row)
   app.post('/api/applications/:id/screenshot', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -521,9 +545,9 @@ export function createApiApp(deps: ApiDependencies): Hono {
       const rawOverride = formData.get('ai_override');
       if (typeof rawOverride === 'string' && rawOverride.trim()) {
         try {
-          const parsed = JSON.parse(rawOverride) as AiStageConfig;
-          if ((parsed.cli === 'codex' || parsed.cli === 'agy') && parsed.model) {
-            aiOverride = parsed;
+          const parsed = AiStageConfigSchema.safeParse(JSON.parse(rawOverride));
+          if (parsed.success) {
+            aiOverride = parsed.data;
           }
         } catch {
           // ignore
@@ -561,7 +585,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     sseHub.emit('activity:added', log, appId);
 
     enqueueAppJob(appId, 'extract_research', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
     });
 
@@ -570,6 +594,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/retry', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -588,7 +613,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     sseHub.emit('activity:added', log, appId);
 
     enqueueAppJob(appId, existing.error_stage || 'extract_research', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.retryFailedStage(ctx, aiOverride);
     });
 
@@ -661,6 +686,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/motivation-letter', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -677,7 +703,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     sseHub.emit('application:updated', updated, appId);
 
     enqueueAppJob(appId, 'motivation_letter', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.runMotivationLetter(ctx, aiOverride);
       const after = await repo.updateApplication(appId, {
         substatus: existing.stage === 'review' ? 'waiting' : 'idle',
@@ -692,6 +718,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/iterate', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -709,7 +736,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     sseHub.emit('application:updated', updated, appId);
 
     enqueueAppJob(appId, 'iterate', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.runIterate(ctx, aiOverride);
     });
 
@@ -729,6 +756,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/apply-selected', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -748,7 +776,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     sseHub.emit('application:updated', updated, appId);
 
     enqueueAppJob(appId, 'apply_revision', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.runApplySelected(ctx, parsed.data.selected_ids, parsed.data.ai_override);
     });
 
@@ -757,6 +785,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/finalize', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     try {
       const result = await repo.finalizeApplication(appId);
       sseHub.emit('application:updated', result.application, appId);
@@ -770,7 +799,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
       // Automatically start public contact research in background
       enqueueAppJob(appId, 'contact_research', async () => {
-        const ctx = await buildAiContext(appId);
+        const ctx = await buildAiContext(appId, oidcToken);
         await aiEngine.runContactResearch(ctx);
       });
 
@@ -782,6 +811,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/mark-applied', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const body = await c.req.json().catch(() => ({}));
     const parsed = MarkAppliedSchema.safeParse(body);
     if (!parsed.success) {
@@ -798,7 +828,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
       const contacts = await repo.listContacts(appId);
       if (contacts.length > 0) {
         enqueueAppJob(appId, 'followup_drafts', async () => {
-          const ctx = await buildAiContext(appId);
+          const ctx = await buildAiContext(appId, oidcToken);
           await aiEngine.runFollowUpDrafts(ctx, contacts[0].id);
         });
       }
@@ -815,6 +845,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/contacts/refresh', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -823,7 +854,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
 
     enqueueAppJob(appId, 'contact_research', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.runContactResearch(ctx, aiOverride);
     });
 
@@ -832,6 +863,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.post('/api/applications/:id/followup/generate', async (c) => {
     const appId = c.req.param('id');
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const existing = await repo.getApplication(appId);
     if (!existing) return c.json({ error: 'Application not found' }, 404);
 
@@ -841,7 +873,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     };
 
     enqueueAppJob(appId, 'followup_drafts', async () => {
-      const ctx = await buildAiContext(appId);
+      const ctx = await buildAiContext(appId, oidcToken);
       await aiEngine.runFollowUpDrafts(ctx, body.contact_id ?? null, body.ai_override);
     });
 
@@ -1107,8 +1139,13 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.get('/api/ai/discovery', async (c) => {
     const refresh = c.req.query('refresh') === '1';
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     try {
-      const result = await aiEngine.discoverAiClis(refresh);
+      const settings = await repo.getSettings();
+      const result = await aiEngine.discoverAiClis(refresh, {
+        apiKeys: settings.ai_api_keys,
+        oidcToken,
+      });
       return c.json(result);
     } catch (err) {
       return c.json(

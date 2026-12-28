@@ -20,7 +20,7 @@ import {
 } from './components/detail/ApplicationDetailDrawer';
 import { SettingsView } from './components/SettingsView';
 import { ToastProvider, useToast } from './components/Toast';
-import { useSse } from './hooks/useSse';
+import { useSse, type LiveSyncMode } from './hooks/useSse';
 import { api, setUnauthorizedHandler } from './lib/api';
 
 function WorkspaceApp({
@@ -45,6 +45,7 @@ function WorkspaceApp({
 
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [discovery, setDiscovery] = useState<AiDiscoveryResult | null>(null);
+  const [syncMode, setSyncMode] = useState<LiveSyncMode>('sse');
 
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
@@ -105,7 +106,20 @@ function WorkspaceApp({
     [loadApplications, loadDetail]
   );
 
-  useSse(handleSseEvent, true);
+  useSse(handleSseEvent, syncMode === 'sse', setSyncMode);
+
+  // Serverless polling fallback (Vercel): poll every 2.5s whenever any application is running
+  const hasRunningApp = applications.some((a) => a.substatus === 'running');
+  useEffect(() => {
+    if (syncMode !== 'poll' || !hasRunningApp) return;
+    const timer = window.setInterval(() => {
+      loadApplications();
+      if (selectedIdRef.current) {
+        loadDetail(selectedIdRef.current, true);
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [syncMode, hasRunningApp, loadApplications, loadDetail]);
 
   const handleSelectRow = (app: ApplicationRecord) => {
     setSelectedId(app.id);

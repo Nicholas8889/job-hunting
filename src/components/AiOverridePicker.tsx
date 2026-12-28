@@ -1,6 +1,12 @@
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useState } from 'react';
 import type { AiCli, AiDiscoveryResult, AiStageConfig } from '@shared/types';
+import {
+  AI_PROVIDER_ORDER,
+  formatModelOptionLabel,
+  formatProviderLabel,
+  pickPreferredModelValue,
+} from '../lib/aiProviders';
 
 interface AiOverridePickerProps {
   label?: string;
@@ -13,7 +19,7 @@ interface AiOverridePickerProps {
 }
 
 export function AiOverridePicker({
-  label = 'Ganti CLI / Model khusus proses ini',
+  label = 'Ganti Provider / Model khusus proses ini',
   defaultConfig,
   discovery,
   value,
@@ -25,23 +31,27 @@ export function AiOverridePicker({
 
   const activeConfig = value ?? defaultConfig;
   const cliInfo = discovery?.clis.find((c) => c.cli === activeConfig.cli);
-  const availableModels = cliInfo?.models.filter((m) => m.available) ?? [];
-  const allModels = cliInfo?.models ?? [];
-  const displayModels = availableModels.length > 0 ? availableModels : allModels;
+  // Show ALL discovered models (never filter down to only Astra or only available)
+  const displayModels = cliInfo?.models ?? [];
 
   const handleCliChange = (nextCli: AiCli) => {
     const info = discovery?.clis.find((c) => c.cli === nextCli);
-    const firstModel =
-      info?.models.find((m) => m.available && m.is_default)?.label ??
-      info?.models.find((m) => m.available)?.label ??
-      info?.models[0]?.label ??
-      defaultConfig.model;
+    const chosen =
+      info?.models.find((m) => m.available && m.is_default) ??
+      info?.models.find((m) => m.is_default) ??
+      info?.models.find((m) => m.available) ??
+      info?.models[0];
+    const firstModel = chosen ? pickPreferredModelValue(chosen) : defaultConfig.model;
     onChange({ cli: nextCli, model: firstModel });
   };
 
   const handleModelChange = (nextModel: string) => {
     onChange({ cli: activeConfig.cli, model: nextModel });
   };
+
+  const matchesActiveModel = displayModels.some(
+    (m) => m.id === activeConfig.model || m.label === activeConfig.model
+  );
 
   return (
     <div
@@ -75,7 +85,9 @@ export function AiOverridePicker({
           {label}
         </span>
         <span className="font-mono-meta" style={{ fontSize: 11, fontWeight: 500 }}>
-          {value ? `${value.cli} · ${value.model}` : `Default (${defaultConfig.cli} · ${defaultConfig.model})`}
+          {value
+            ? `${value.cli} · ${value.model}`
+            : `Default (${defaultConfig.cli} · ${defaultConfig.model})`}
         </span>
       </button>
 
@@ -90,36 +102,40 @@ export function AiOverridePicker({
             gap: 10,
           }}
         >
-          <div style={{ display: 'grid', gridTemplateColumns: '140px 1fr', gap: 10 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '190px 1fr', gap: 10 }}>
             <div>
-              <label className="field-label">CLI</label>
+              <label className="field-label">Provider</label>
               <select
                 className="field-select"
                 value={activeConfig.cli}
                 onChange={(e) => handleCliChange(e.target.value as AiCli)}
               >
-                <option value="codex">
-                  Codex{discovery?.clis.find((c) => c.cli === 'codex')?.installed === false ? ' (tidak terpasang)' : ''}
-                </option>
-                <option value="agy">
-                  Antigravity{discovery?.clis.find((c) => c.cli === 'agy')?.installed === false ? ' (tidak terpasang)' : ''}
-                </option>
+                {AI_PROVIDER_ORDER.map((cliKey) => {
+                  const info = discovery?.clis.find((c) => c.cli === cliKey);
+                  const suffix =
+                    info && !info.installed ? ' (belum aktif)' : '';
+                  return (
+                    <option key={cliKey} value={cliKey}>
+                      {formatProviderLabel(cliKey)}
+                      {suffix}
+                    </option>
+                  );
+                })}
               </select>
             </div>
             <div>
-              <label className="field-label">Model</label>
+              <label className="field-label">Model ({displayModels.length})</label>
               <select
                 className="field-select"
                 value={activeConfig.model}
                 onChange={(e) => handleModelChange(e.target.value)}
               >
-                {!displayModels.some((m) => m.label === activeConfig.model || m.id === activeConfig.model) && (
+                {!matchesActiveModel && (
                   <option value={activeConfig.model}>{activeConfig.model}</option>
                 )}
                 {displayModels.map((m) => (
-                  <option key={m.id} value={m.label}>
-                    {m.label}
-                    {m.available ? '' : ' (tidak tersedia)'}
+                  <option key={m.id} value={pickPreferredModelValue(m)}>
+                    {formatModelOptionLabel(m)}
                   </option>
                 ))}
               </select>

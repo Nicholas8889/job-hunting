@@ -1,5 +1,6 @@
 import type { z } from 'zod';
 import type {
+  AiApiKeysSchema,
   AiCliSchema,
   AiStageConfigMapSchema,
   AiStageConfigSchema,
@@ -42,6 +43,7 @@ export type SourceType = z.infer<typeof SourceTypeSchema>;
 export type DocType = z.infer<typeof DocTypeSchema>;
 export type DocCreatedBy = z.infer<typeof DocCreatedBySchema>;
 export type AiCli = z.infer<typeof AiCliSchema>;
+export type AiApiKeys = z.infer<typeof AiApiKeysSchema>;
 export type AiStage = z.infer<typeof AiStageSchema>;
 export type ScheduledEmailStatus = z.infer<typeof ScheduledEmailStatusSchema>;
 
@@ -222,6 +224,11 @@ export interface DiscoveredCliInfo {
   error: string | null;
 }
 
+export interface AiDiscoveryOptions {
+  apiKeys?: AiApiKeys;
+  oidcToken?: string;
+}
+
 export interface AiDiscoveryResult {
   clis: DiscoveredCliInfo[];
   defaults: AiStageConfigMap;
@@ -322,6 +329,7 @@ export interface AiPipelineContext {
   application: ApplicationRecord;
   masterSnapshot: MasterSnapshot;
   settings: AppSettings;
+  oidcToken?: string;
   latestCv: DocumentVersionRecord<TailoredCv> | null;
   latestPortfolio: DocumentVersionRecord<PortfolioOverrides> | null;
   latestIterateRun: IterateRunRecord | null;
@@ -334,7 +342,10 @@ export interface AiPipelineContext {
  * Contract for server/ai/index.ts (@ai-engine)
  */
 export interface AiEngineModule {
-  discoverAiClis(forceRefresh?: boolean): Promise<AiDiscoveryResult>;
+  discoverAiClis(
+    forceRefresh?: boolean,
+    options?: AiDiscoveryOptions
+  ): Promise<AiDiscoveryResult>;
   runIntakeAndGenerate(
     ctx: AiPipelineContext,
     aiOverride?: AiStageConfig

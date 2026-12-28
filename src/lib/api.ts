@@ -381,6 +381,7 @@ export const api = {
     contact_preferences?: string;
     smtp?: Partial<AppSettings['smtp']>;
     ai_stages?: Partial<AppSettings['ai_stages']>;
+    ai_api_keys?: Partial<AppSettings['ai_api_keys']>;
   }): Promise<AppSettings> {
     return request<AppSettings>('/api/settings', {
       method: 'PUT',

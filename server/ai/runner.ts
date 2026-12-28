@@ -1,16 +1,19 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { z } from 'zod';
 import { zodToJsonSchema } from 'zod-to-json-schema';
-import type { AiCli, AiStage } from '../../shared/types.js';
+import type { AiApiKeys, AiCli, AiStage } from '../../shared/types.js';
 import {
+  isHttpProvider,
   isModelUnavailableText,
   ModelUnavailableError,
+  resolveHttpProviderCredentials,
   resolveStageModel,
 } from './discovery.js';
+import type { HttpAiCli } from './discovery.js';
 
 export interface AiStageRequest<T> {
   stage: AiStage;
@@ -22,6 +25,8 @@ export interface AiStageRequest<T> {
   webSearch?: boolean;
   imagePaths?: string[];
   timeoutMs?: number;
+  apiKeys?: AiApiKeys;
+  oidcToken?: string;
   runner?: AiRunnerFn;
 }
 
@@ -717,12 +722,211 @@ function defaultMockPayload(
 }
 
 /**
- * Execute a structured AI stage against either `codex exec` or `agy -p`,
+ * Redact API keys / bearer tokens from error messages so secrets are never leaked.
+ */
+export function redactSecrets(text: string, secrets: string[]): string {
+  let out = text;
+  for (const secret of secrets) {
+    const trimmed = secret.trim();
+    if (trimmed.length >= 4) {
+      out = out.split(trimmed).join('[REDACTED]');
+    }
+  }
+  return out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+}
+
+function guessImageMimeType(pathOrUrl: string): string {
+  const ext = extname(pathOrUrl.split('?')[0] ?? '').toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  if (ext === '.gif') return 'image/gif';
+  return 'image/png';
+}
+
+function imageInputToDataUrl(imgPathOrUrl: string): string | null {
+  const trimmed = imgPathOrUrl.trim();
+  if (!trimmed) return null;
+  if (/^data:image\//i.test(trimmed)) return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (!existsSync(trimmed)) return null;
+  const buf = readFileSync(trimmed);
+  const mime = guessImageMimeType(trimmed);
+  return `data:${mime};base64,${buf.toString('base64')}`;
+}
+
+export interface HttpChatRequestSpec {
+  url: string;
+  headers: Record<string, string>;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Build OpenAI-compatible HTTP chat completion payload for cloud providers
+ * (`vercel-gateway`, `gemini`, `openai`). Exported for unit testing.
+ */
+export function buildHttpChatRequest(params: {
+  cli: HttpAiCli;
+  modelId: string;
+  endpoint: string;
+  token: string;
+  prompt: string;
+  schemaJson: Record<string, unknown>;
+  schemaName: string;
+  imagePaths?: string[];
+}): HttpChatRequestSpec {
+  const systemPrompt = [
+    'You are a strict structured JSON assistant.',
+    'Respond ONLY with a single valid JSON object matching the JSON Schema below.',
+    'Do NOT include markdown fences, commentary, or extra prose.',
+    'You have NO email-sending tools and NO access to email credentials.',
+    `JSON_SCHEMA (${params.schemaName}):\n${JSON.stringify(params.schemaJson)}`,
+  ].join('\n\n');
+
+  const imageDataUrls = (params.imagePaths ?? [])
+    .map((p) => imageInputToDataUrl(p))
+    .filter((u): u is string => Boolean(u));
+
+  const userContent: string | Array<Record<string, unknown>> =
+    imageDataUrls.length > 0
+      ? [
+          { type: 'text', text: params.prompt },
+          ...imageDataUrls.map((url) => ({
+            type: 'image_url',
+            image_url: { url },
+          })),
+        ]
+      : params.prompt;
+
+  const isReasoningModel = /(^|\/)(o1|o3|o4|gpt-5)/i.test(params.modelId);
+  const body: Record<string, unknown> = {
+    model: params.modelId,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userContent },
+    ],
+    response_format: { type: 'json_object' },
+  };
+  if (!isReasoningModel) {
+    body.temperature = 0.2;
+  }
+
+  return {
+    url: params.endpoint,
+    headers: {
+      Authorization: `Bearer ${params.token}`,
+      'Content-Type': 'application/json',
+    },
+    body,
+  };
+}
+
+/**
+ * Execute a structured JSON request against a cloud HTTP provider
+ * (`vercel-gateway`, `gemini`, `openai`).
+ */
+export async function runHttpStructuredAi(params: {
+  cli: HttpAiCli;
+  modelId: string;
+  requestedModel: string;
+  prompt: string;
+  schemaJson: Record<string, unknown>;
+  schemaName: string;
+  imagePaths: string[];
+  timeoutMs: number;
+  apiKeys?: AiApiKeys;
+  oidcToken?: string;
+}): Promise<string> {
+  const creds = resolveHttpProviderCredentials(params.cli, params.apiKeys, params.oidcToken);
+  if (!creds) {
+    throw new ModelUnavailableError(
+      params.cli,
+      params.requestedModel,
+      [],
+      `Provider "${params.cli}" is missing API credentials.`
+    );
+  }
+
+  const req = buildHttpChatRequest({
+    cli: params.cli,
+    modelId: params.modelId,
+    endpoint: creds.endpoint,
+    token: creds.token,
+    prompt: params.prompt,
+    schemaJson: params.schemaJson,
+    schemaName: params.schemaName,
+    imagePaths: params.imagePaths,
+  });
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+
+  try {
+    const res = await fetch(req.url, {
+      method: 'POST',
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+      signal: controller.signal,
+    });
+
+    const rawText = await res.text();
+    if (!res.ok) {
+      const safeMsg = redactSecrets(rawText, [creds.token]).slice(0, 600);
+      if (res.status === 401 || res.status === 403 || res.status === 404 || isModelUnavailableText(safeMsg)) {
+        throw new ModelUnavailableError(
+          params.cli,
+          params.requestedModel,
+          [],
+          `Provider "${params.cli}" rejected model "${params.modelId}" (HTTP ${res.status}): ${safeMsg}`
+        );
+      }
+      throw new Error(`Provider "${params.cli}" returned HTTP ${res.status}: ${safeMsg}`);
+    }
+
+    const parsed = tryJsonParse(rawText);
+    if (!parsed.ok || !parsed.value || typeof parsed.value !== 'object') {
+      throw new Error(`Provider "${params.cli}" returned non-JSON HTTP response.`);
+    }
+
+    const payload = parsed.value as {
+      choices?: Array<{ message?: { content?: unknown } }>;
+      error?: { message?: string };
+    };
+    if (payload.error?.message) {
+      const safeErr = redactSecrets(payload.error.message, [creds.token]);
+      if (isModelUnavailableText(safeErr)) {
+        throw new ModelUnavailableError(params.cli, params.requestedModel, [], safeErr);
+      }
+      throw new Error(`Provider "${params.cli}" error: ${safeErr}`);
+    }
+
+    const content = payload.choices?.[0]?.message?.content;
+    if (typeof content === 'string') {
+      return content;
+    }
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => (part && typeof part === 'object' && 'text' in part ? String((part as { text: unknown }).text) : ''))
+        .join('\n')
+        .trim();
+    }
+    throw new Error(`Provider "${params.cli}" returned an empty completion.`);
+  } catch (err) {
+    if (err instanceof ModelUnavailableError) throw err;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(redactSecrets(rawMsg, [creds.token]));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Execute a structured AI stage against either a local CLI (`codex exec`,
+ * `agy -p`) or a cloud HTTP provider (`vercel-gateway`, `gemini`, `openai`),
  * strictly enforcing:
- * - No silent fallback when a model is unavailable
- * - Read-only / sandboxed non-interactive execution
+ * - No silent fallback when a model/provider is unavailable
+ * - Read-only / sandboxed non-interactive execution for CLIs
  * - Fresh session on every call (critical for Iterate independence)
- * - No SMTP/email credentials leaked to subprocess env
+ * - No SMTP/email credentials leaked to subprocess env or prompts
  * - Strict Zod validation on parsed JSON output
  */
 export async function runStructuredAi<T>(
@@ -736,8 +940,11 @@ export async function runStructuredAi<T>(
   // Resolve requested model (throws ModelUnavailableError on mismatch; NEVER silently falls back)
   const resolved = await resolveStageModel(request.cli, request.model, {
     isMockMode,
+    apiKeys: request.apiKeys,
+    oidcToken: request.oidcToken,
   });
 
+  const isHttp = isHttpProvider(resolved.cli);
   const isCodex = resolved.cli === 'codex';
   const strictBundle = isCodex
     ? createStrictCliSchema(request.schema, request.schemaName)
@@ -752,7 +959,55 @@ export async function runStructuredAi<T>(
   const imagePaths = (request.imagePaths ?? []).filter((p) => p && p.trim().length > 0);
   const webSearch = Boolean(request.webSearch);
 
-  // Build temp directory for schema/output files
+  const activeRunner = request.runner ?? customMockRunner;
+
+  // Cloud HTTP path: zero temp files / subprocesses (Vercel serverless native)
+  if (isHttp) {
+    let rawOutput: string;
+    if (activeRunner) {
+      rawOutput = await activeRunner({
+        stage: request.stage,
+        cli: resolved.cli,
+        modelId: resolved.modelId,
+        modelLabel: resolved.modelLabel,
+        executable: null,
+        prompt: request.prompt,
+        schemaJson,
+        schemaName: request.schemaName,
+        webSearch,
+        imagePaths,
+        timeoutMs,
+        args: [],
+      });
+    } else if (process.env.AI_RUNNER_MODE === 'mock') {
+      rawOutput = JSON.stringify(defaultMockPayload(request.stage, request.prompt, request.schemaName));
+    } else {
+      rawOutput = await runHttpStructuredAi({
+        cli: resolved.cli as HttpAiCli,
+        modelId: resolved.modelId,
+        requestedModel: request.model,
+        prompt: request.prompt,
+        schemaJson,
+        schemaName: request.schemaName,
+        imagePaths,
+        timeoutMs,
+        apiKeys: request.apiKeys,
+        oidcToken: request.oidcToken,
+      });
+    }
+
+    const parsedJson = parseJsonOutput(rawOutput);
+    const validated = request.schema.parse(parsedJson);
+    return {
+      data: validated,
+      cli: resolved.cli,
+      model: resolved.modelId,
+      modelLabel: resolved.modelLabel,
+      raw: rawOutput,
+    };
+  }
+
+  // Local CLI path (`codex` / `agy`): build temp directory for schema/output files
   const tempDir = join(tmpdir(), `jobhunt-ai-${randomUUID()}`);
   mkdirSync(tempDir, { recursive: true });
   const schemaFilePath = join(tempDir, `${request.schemaName}.schema.json`);
@@ -797,7 +1052,6 @@ export async function runStructuredAi<T>(
       });
     }
 
-    const activeRunner = request.runner ?? customMockRunner;
     if (activeRunner) {
       rawOutput = await activeRunner({
         stage: request.stage,

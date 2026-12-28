@@ -39,7 +39,13 @@ export const DocCreatedBySchema = z.enum([
   'ai_revision',
 ]);
 
-export const AiCliSchema = z.enum(['codex', 'agy']);
+export const AiCliSchema = z.enum(['codex', 'agy', 'vercel-gateway', 'gemini', 'openai']);
+
+export const AiApiKeysSchema = z.object({
+  vercel_gateway_key: z.string().default(''),
+  gemini_api_key: z.string().default(''),
+  openai_api_key: z.string().default(''),
+});
 
 export const AiStageSchema = z.enum([
   'extract_research',
@@ -289,6 +295,11 @@ export const AppSettingsSchema = z.object({
   contact_preferences: z.string().default(''),
   smtp: SmtpSettingsSchema,
   ai_stages: AiStageConfigMapSchema,
+  ai_api_keys: AiApiKeysSchema.default({
+    vercel_gateway_key: '',
+    gemini_api_key: '',
+    openai_api_key: '',
+  }),
 });
 
 export const PartialAppSettingsSchema = z.object({
@@ -296,6 +307,7 @@ export const PartialAppSettingsSchema = z.object({
   contact_preferences: z.string().optional(),
   smtp: SmtpSettingsSchema.partial().optional(),
   ai_stages: AiStageConfigMapSchema.partial().optional(),
+  ai_api_keys: AiApiKeysSchema.partial().optional(),
 });
 
 export const CreateApplicationRequestSchema = z.object({
@@ -388,6 +400,15 @@ export const DEFAULT_AI_STAGES: z.infer<typeof AiStageConfigMapSchema> = {
   apply_revision: { cli: 'codex', model: 'GPT-6.3 Astra' },
   contact_research: { cli: 'agy', model: 'Gemini Helium' },
   followup_drafts: { cli: 'agy', model: 'Gemini Helium' },
+};
+
+export const DEFAULT_VERCEL_AI_STAGES: z.infer<typeof AiStageConfigMapSchema> = {
+  extract_research: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },
+  write_docs: { cli: 'vercel-gateway', model: 'openai/gpt-4.1' },
+  iterate: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },
+  apply_revision: { cli: 'vercel-gateway', model: 'openai/gpt-4.1' },
+  contact_research: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },
+  followup_drafts: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },
 };
 
 export const DEFAULT_WRITING_STYLE =

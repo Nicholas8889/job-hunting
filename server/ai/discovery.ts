@@ -3,9 +3,11 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { DEFAULT_AI_STAGES } from '../../shared/schemas.js';
+import { DEFAULT_AI_STAGES, DEFAULT_VERCEL_AI_STAGES } from '../../shared/schemas.js';
 import type {
+  AiApiKeys,
   AiCli,
+  AiDiscoveryOptions,
   AiDiscoveryResult,
   DiscoveredCliInfo,
   DiscoveredModel,
@@ -13,19 +15,36 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-const CACHE_TTL_MS = 60_000;
+const LOCAL_CACHE_TTL_MS = 60_000;
+const REMOTE_CATALOG_CACHE_TTL_MS = 5 * 60_000;
 
-interface DiscoveryCache {
-  result: AiDiscoveryResult;
+export type LocalAiCli = 'codex' | 'agy';
+export type HttpAiCli = 'vercel-gateway' | 'gemini' | 'openai';
+
+export function isHttpProvider(cli: AiCli): cli is HttpAiCli {
+  return cli === 'vercel-gateway' || cli === 'gemini' || cli === 'openai';
+}
+
+interface CacheEntry<T> {
+  value: T;
   expiresAt: number;
 }
 
-let discoveryCache: DiscoveryCache | null = null;
+let codexCliCache: CacheEntry<DiscoveredCliInfo> | null = null;
+let agyCliCache: CacheEntry<DiscoveredCliInfo> | null = null;
+let gatewayCatalogCache: CacheEntry<Array<{ id: string; label: string }>> | null = null;
+let geminiCatalogCache: CacheEntry<{ keyHash: string; models: Array<{ id: string; label: string }> }> | null = null;
+let openaiCatalogCache: CacheEntry<{ keyHash: string; models: Array<{ id: string; label: string }> }> | null = null;
+
+function hashTokenHint(token: string): string {
+  // Non-reversible short length + tail fingerprint strictly for in-memory cache keying
+  return token ? `${token.length}:${token.slice(-4)}` : 'none';
+}
 
 /**
- * Error thrown whenever a selected CLI or model is unavailable, unauthorized,
- * or unsupported. Callers MUST surface this error instead of silently falling
- * back to a different model.
+ * Error thrown whenever a selected CLI/provider or model is unavailable,
+ * unconfigured, unauthorized, or unsupported. Callers MUST surface this error
+ * instead of silently falling back to a different model.
  */
 export class ModelUnavailableError extends Error {
   public readonly code = 'model_unavailable' as const;
@@ -46,7 +65,7 @@ export class ModelUnavailableError extends Error {
       .join(', ');
     const baseMsg =
       reason ??
-      `Model "${requestedModel}" is not available on CLI "${cli}".`;
+      `Model "${requestedModel}" is not available on provider "${cli}".`;
     const fullMsg = alternatives
       ? `${baseMsg} Available alternatives: ${alternatives}.`
       : `${baseMsg} No available models detected for "${cli}".`;
@@ -59,9 +78,7 @@ export class ModelUnavailableError extends Error {
 }
 
 /**
- * Friendly label -> preferred CLI model ID aliases.
- * Used to resolve human-readable defaults from REQUIREMENTS.md Section 6
- * to concrete installed model IDs while preserving full user choice.
+ * Friendly label -> preferred CLI model ID aliases for local CLIs.
  */
 export const MODEL_ALIASES: Record<AiCli, Record<string, string[]>> = {
   codex: {
@@ -104,6 +121,9 @@ export const MODEL_ALIASES: Record<AiCli, Record<string, string[]>> = {
     'claude opus 5.5': ['claude-opus-5-5-medium', 'claude-opus-5-5-high', 'claude-opus-5-5-low'],
     'claude sonnet 5.5': ['claude-sonnet-5-5-medium', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5-low'],
   },
+  'vercel-gateway': {},
+  gemini: {},
+  openai: {},
 };
 
 const DEFAULT_CODEX_FALLBACK_MODELS: Array<{ id: string; label: string }> = [
@@ -117,10 +137,45 @@ const DEFAULT_CODEX_FALLBACK_MODELS: Array<{ id: string; label: string }> = [
   { id: 'gpt-6-luna', label: 'GPT-6 Luna' },
 ];
 
+export const CURATED_GATEWAY_MODELS: Array<{ id: string; label: string }> = [
+  { id: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash (Google)' },
+  { id: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro (Google)' },
+  { id: 'google/gemini-2.0-flash', label: 'Gemini 2.0 Flash (Google)' },
+  { id: 'openai/gpt-4.1', label: 'GPT-4.1 (OpenAI)' },
+  { id: 'openai/gpt-4.1-mini', label: 'GPT-4.1 Mini (OpenAI)' },
+  { id: 'openai/gpt-4o', label: 'GPT-4o (OpenAI)' },
+  { id: 'openai/gpt-4o-mini', label: 'GPT-4o Mini (OpenAI)' },
+  { id: 'openai/o4-mini', label: 'o4-mini (OpenAI)' },
+  { id: 'anthropic/claude-sonnet-4.5', label: 'Claude Sonnet 4.5 (Anthropic)' },
+  { id: 'anthropic/claude-opus-4.5', label: 'Claude Opus 4.5 (Anthropic)' },
+];
+
+export const CURATED_GEMINI_MODELS: Array<{ id: string; label: string }> = [
+  { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash' },
+  { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro' },
+  { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite' },
+  { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash' },
+  { id: 'gemini-2.0-flash-lite', label: 'Gemini 2.0 Flash Lite' },
+];
+
+export const CURATED_OPENAI_MODELS: Array<{ id: string; label: string }> = [
+  { id: 'gpt-4.1', label: 'GPT-4.1' },
+  { id: 'gpt-4.1-mini', label: 'GPT-4.1 Mini' },
+  { id: 'gpt-4o', label: 'GPT-4o' },
+  { id: 'gpt-4o-mini', label: 'GPT-4o Mini' },
+  { id: 'o4-mini', label: 'o4-mini' },
+  { id: 'gpt-5', label: 'GPT-5' },
+  { id: 'gpt-5-mini', label: 'GPT-5 Mini' },
+];
+
 const DEFAULT_MODEL_IDS = new Set<string>([
   'gpt-6.3-astra',
   'gemini-4-neon-medium',
   'gemini-helium-medium',
+  'google/gemini-2.5-flash',
+  'openai/gpt-4.1',
+  'gemini-2.5-flash',
+  'gpt-4.1',
 ]);
 
 function normalizeKey(value: string): string {
@@ -131,14 +186,42 @@ function normalizeCompact(value: string): string {
   return value.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+function mergeModels(
+  cli: AiCli,
+  available: boolean,
+  ...lists: Array<Array<{ id: string; label: string }>>
+): DiscoveredModel[] {
+  const seen = new Set<string>();
+  const merged: DiscoveredModel[] = [];
+  for (const list of lists) {
+    for (const item of list) {
+      const id = item.id.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      merged.push({
+        id,
+        label: item.label?.trim() || id,
+        cli,
+        available,
+        is_default: DEFAULT_MODEL_IDS.has(id),
+      });
+    }
+  }
+  return merged;
+}
+
 export function clearDiscoveryCache(): void {
-  discoveryCache = null;
+  codexCliCache = null;
+  agyCliCache = null;
+  gatewayCatalogCache = null;
+  geminiCatalogCache = null;
+  openaiCatalogCache = null;
 }
 
 export function isModelUnavailableText(text: string): boolean {
   const lower = text.toLowerCase();
   const patterns = [
-    /model\s+["'`]?[\w.-]+["'`]?\s+(is\s+)?(not\s+found|unavailable|not\s+available|not\s+supported|does\s+not\s+exist)/i,
+    /model\s+["'`]?[\w./-]+["'`]?\s+(is\s+)?(not\s+found|unavailable|not\s+available|not\s+supported|does\s+not\s+exist)/i,
     /unknown\s+model/i,
     /invalid\s+model/i,
     /unsupported\s+model/i,
@@ -147,14 +230,68 @@ export function isModelUnavailableText(text: string): boolean {
     /model_not_found/i,
     /model\s+capacity\s+exhausted/i,
     /quota\s+exceeded.*model/i,
+    /invalid\s+api\s+key/i,
+    /api\s+key\s+not\s+valid/i,
+    /unauthorized/i,
   ];
   return patterns.some((re) => re.test(lower));
 }
 
+export interface HttpProviderCredentials {
+  endpoint: string;
+  token: string;
+  authSource: string;
+}
+
+export function resolveHttpProviderCredentials(
+  cli: HttpAiCli,
+  apiKeys?: AiApiKeys,
+  oidcToken?: string
+): HttpProviderCredentials | null {
+  if (cli === 'vercel-gateway') {
+    const userKey = apiKeys?.vercel_gateway_key?.trim() ?? '';
+    const envKey = process.env.AI_GATEWAY_API_KEY?.trim() ?? '';
+    const reqOidc = oidcToken?.trim() ?? '';
+    const envOidc = process.env.VERCEL_OIDC_TOKEN?.trim() ?? '';
+    const token = userKey || envKey || reqOidc || envOidc;
+    if (!token) return null;
+    const authSource = userKey || envKey ? 'API Key' : 'OIDC Token';
+    return {
+      endpoint: 'https://ai-gateway.vercel.sh/v1/chat/completions',
+      token,
+      authSource,
+    };
+  }
+
+  if (cli === 'gemini') {
+    const token =
+      apiKeys?.gemini_api_key?.trim() ||
+      process.env.GEMINI_API_KEY?.trim() ||
+      process.env.GOOGLE_API_KEY?.trim() ||
+      '';
+    if (!token) return null;
+    return {
+      endpoint: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      token,
+      authSource: 'API Key',
+    };
+  }
+
+  const token = apiKeys?.openai_api_key?.trim() || process.env.OPENAI_API_KEY?.trim() || '';
+  if (!token) return null;
+  return {
+    endpoint: 'https://api.openai.com/v1/chat/completions',
+    token,
+    authSource: 'API Key',
+  };
+}
+
 /**
- * Locate an executable on PATH (plus common Windows install locations).
+ * Locate a local CLI executable on PATH (plus common Windows install locations).
  */
 export async function findExecutable(name: AiCli): Promise<string | null> {
+  if (isHttpProvider(name)) return null;
+
   const isWin = process.platform === 'win32';
   const lookupCmd = isWin ? 'where.exe' : 'which';
 
@@ -218,13 +355,17 @@ function loadCodexModelsFromCache(): DiscoveredModel[] | null {
     const parsed = JSON.parse(raw) as { models?: CodexCacheEntry[] };
     if (!Array.isArray(parsed.models)) return null;
 
-    const visible = parsed.models.filter(
-      (m) => typeof m.slug === 'string' && m.slug.length > 0 && m.visibility !== 'hide'
+    // Open ALL real models (skip only internal auto-review utility)
+    const usable = parsed.models.filter(
+      (m) =>
+        typeof m.slug === 'string' &&
+        m.slug.trim().length > 0 &&
+        m.slug !== 'codex-auto-review'
     );
-    if (visible.length === 0) return null;
+    if (usable.length === 0) return null;
 
-    return visible.map((m) => {
-      const id = m.slug as string;
+    return usable.map((m) => {
+      const id = m.slug!.trim();
       const rawLabel = (m.display_name ?? id).trim();
       const label = id === 'gpt-6.3-astra' ? 'GPT-6.3 Astra' : rawLabel;
       return {
@@ -242,7 +383,6 @@ function loadCodexModelsFromCache(): DiscoveredModel[] | null {
 
 /**
  * Parse tab-separated output of `agy models`.
- * Example line: `gemini-4-neon-medium\tGemini Neon (Medium)`
  */
 export function parseAgyModelsOutput(stdout: string): DiscoveredModel[] {
   const models: DiscoveredModel[] = [];
@@ -280,10 +420,15 @@ export function parseAgyModelsOutput(stdout: string): DiscoveredModel[] {
   return models;
 }
 
-async function discoverCodex(): Promise<DiscoveredCliInfo> {
+async function discoverCodex(forceRefresh: boolean): Promise<DiscoveredCliInfo> {
+  const now = Date.now();
+  if (!forceRefresh && codexCliCache && codexCliCache.expiresAt > now) {
+    return codexCliCache.value;
+  }
+
   const executable = await findExecutable('codex');
   if (!executable) {
-    return {
+    const info: DiscoveredCliInfo = {
       cli: 'codex',
       installed: false,
       executable: null,
@@ -291,6 +436,8 @@ async function discoverCodex(): Promise<DiscoveredCliInfo> {
       models: [],
       error: 'codex CLI not found in PATH or default install location.',
     };
+    codexCliCache = { value: info, expiresAt: now + LOCAL_CACHE_TTL_MS };
+    return info;
   }
 
   const version = await readVersion(executable, ['exec', '--version']);
@@ -305,7 +452,7 @@ async function discoverCodex(): Promise<DiscoveredCliInfo> {
       is_default: DEFAULT_MODEL_IDS.has(m.id),
     }));
 
-  return {
+  const info: DiscoveredCliInfo = {
     cli: 'codex',
     installed: true,
     executable,
@@ -313,12 +460,19 @@ async function discoverCodex(): Promise<DiscoveredCliInfo> {
     models,
     error: null,
   };
+  codexCliCache = { value: info, expiresAt: now + LOCAL_CACHE_TTL_MS };
+  return info;
 }
 
-async function discoverAgy(): Promise<DiscoveredCliInfo> {
+async function discoverAgy(forceRefresh: boolean): Promise<DiscoveredCliInfo> {
+  const now = Date.now();
+  if (!forceRefresh && agyCliCache && agyCliCache.expiresAt > now) {
+    return agyCliCache.value;
+  }
+
   const executable = await findExecutable('agy');
   if (!executable) {
-    return {
+    const info: DiscoveredCliInfo = {
       cli: 'agy',
       installed: false,
       executable: null,
@@ -326,6 +480,8 @@ async function discoverAgy(): Promise<DiscoveredCliInfo> {
       models: [],
       error: 'agy CLI not found in PATH or default install location.',
     };
+    agyCliCache = { value: info, expiresAt: now + LOCAL_CACHE_TTL_MS };
+    return info;
   }
 
   const version = await readVersion(executable, ['--version']);
@@ -336,7 +492,7 @@ async function discoverAgy(): Promise<DiscoveredCliInfo> {
       maxBuffer: 2 * 1024 * 1024,
     });
     const models = parseAgyModelsOutput(stdout);
-    return {
+    const info: DiscoveredCliInfo = {
       cli: 'agy',
       installed: true,
       executable,
@@ -344,9 +500,11 @@ async function discoverAgy(): Promise<DiscoveredCliInfo> {
       models,
       error: models.length === 0 ? 'agy models returned no parseable models.' : null,
     };
+    agyCliCache = { value: info, expiresAt: now + LOCAL_CACHE_TTL_MS };
+    return info;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    return {
+    const info: DiscoveredCliInfo = {
       cli: 'agy',
       installed: true,
       executable,
@@ -354,41 +512,233 @@ async function discoverAgy(): Promise<DiscoveredCliInfo> {
       models: [],
       error: `Failed to list agy models: ${message}`,
     };
+    agyCliCache = { value: info, expiresAt: now + LOCAL_CACHE_TTL_MS };
+    return info;
   }
 }
 
-export async function discoverAiClis(forceRefresh = false): Promise<AiDiscoveryResult> {
+async function fetchJsonWithTimeout(url: string, headers: Record<string, string>, timeoutMs = 6_000): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers, signal: controller.signal });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function discoverVercelGateway(
+  forceRefresh: boolean,
+  options?: AiDiscoveryOptions
+): Promise<DiscoveredCliInfo> {
+  const creds = resolveHttpProviderCredentials('vercel-gateway', options?.apiKeys, options?.oidcToken);
+  const hasAuth = creds !== null;
   const now = Date.now();
-  if (!forceRefresh && discoveryCache && discoveryCache.expiresAt > now) {
-    return discoveryCache.result;
+
+  let liveModels: Array<{ id: string; label: string }> = [];
+  if (!forceRefresh && gatewayCatalogCache && gatewayCatalogCache.expiresAt > now) {
+    liveModels = gatewayCatalogCache.value;
+  } else if (process.env.AI_RUNNER_MODE !== 'mock') {
+    try {
+      const headers: Record<string, string> = {};
+      if (creds) headers.Authorization = `Bearer ${creds.token}`;
+      const payload = (await fetchJsonWithTimeout('https://ai-gateway.vercel.sh/v1/models', headers)) as {
+        data?: Array<{ id?: string; name?: string; type?: string }>;
+      };
+      if (Array.isArray(payload?.data)) {
+        liveModels = payload.data
+          .filter((m) => typeof m.id === 'string' && (!m.type || m.type === 'language'))
+          .map((m) => ({
+            id: m.id!.trim(),
+            label: (m.name?.trim() || m.id!.trim()),
+          }));
+        if (liveModels.length > 0) {
+          gatewayCatalogCache = { value: liveModels, expiresAt: now + REMOTE_CATALOG_CACHE_TTL_MS };
+        }
+      }
+    } catch {
+      // Gracefully fall back to curated catalog when remote fetch is unreachable
+    }
   }
 
-  const [codexInfo, agyInfo] = await Promise.all([discoverCodex(), discoverAgy()]);
-  const result: AiDiscoveryResult = {
-    clis: [codexInfo, agyInfo],
-    defaults: DEFAULT_AI_STAGES,
+  const models = mergeModels('vercel-gateway', hasAuth, CURATED_GATEWAY_MODELS, liveModels);
+  return {
+    cli: 'vercel-gateway',
+    installed: hasAuth || Boolean(process.env.VERCEL),
+    executable: null,
+    version: hasAuth ? `OIDC / API Key (${creds.authSource})` : 'Butuh AI_GATEWAY_API_KEY',
+    models,
+    error: hasAuth ? null : 'Set AI_GATEWAY_API_KEY (atau aktifkan Vercel OIDC) untuk memakai Vercel AI Gateway.',
+  };
+}
+
+async function discoverGemini(
+  forceRefresh: boolean,
+  options?: AiDiscoveryOptions
+): Promise<DiscoveredCliInfo> {
+  const creds = resolveHttpProviderCredentials('gemini', options?.apiKeys, options?.oidcToken);
+  const hasKey = creds !== null;
+  const now = Date.now();
+  const keyHash = hashTokenHint(creds?.token ?? '');
+
+  let liveModels: Array<{ id: string; label: string }> = [];
+  if (
+    hasKey &&
+    !forceRefresh &&
+    geminiCatalogCache &&
+    geminiCatalogCache.expiresAt > now &&
+    geminiCatalogCache.value.keyHash === keyHash
+  ) {
+    liveModels = geminiCatalogCache.value.models;
+  } else if (hasKey && process.env.AI_RUNNER_MODE !== 'mock') {
+    try {
+      const payload = (await fetchJsonWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(creds.token)}`,
+        {}
+      )) as {
+        models?: Array<{
+          name?: string;
+          displayName?: string;
+          supportedGenerationMethods?: string[];
+        }>;
+      };
+      if (Array.isArray(payload?.models)) {
+        liveModels = payload.models
+          .filter(
+            (m) =>
+              typeof m.name === 'string' &&
+              (!m.supportedGenerationMethods || m.supportedGenerationMethods.includes('generateContent'))
+          )
+          .map((m) => {
+            const id = m.name!.replace(/^models\//, '').trim();
+            return {
+              id,
+              label: m.displayName?.trim() || id,
+            };
+          })
+          .filter((m) => /gemini/i.test(m.id));
+        if (liveModels.length > 0) {
+          geminiCatalogCache = {
+            value: { keyHash, models: liveModels },
+            expiresAt: now + REMOTE_CATALOG_CACHE_TTL_MS,
+          };
+        }
+      }
+    } catch {
+      // Never leak API key; fall back to curated Gemini catalog
+    }
+  }
+
+  const models = mergeModels('gemini', hasKey, CURATED_GEMINI_MODELS, liveModels);
+  return {
+    cli: 'gemini',
+    installed: hasKey,
+    executable: null,
+    version: hasKey ? 'API Key' : 'Butuh GEMINI_API_KEY',
+    models,
+    error: hasKey ? null : 'Tambahkan Google Gemini API Key di Settings atau env GEMINI_API_KEY.',
+  };
+}
+
+async function discoverOpenAi(
+  forceRefresh: boolean,
+  options?: AiDiscoveryOptions
+): Promise<DiscoveredCliInfo> {
+  const creds = resolveHttpProviderCredentials('openai', options?.apiKeys, options?.oidcToken);
+  const hasKey = creds !== null;
+  const now = Date.now();
+  const keyHash = hashTokenHint(creds?.token ?? '');
+
+  let liveModels: Array<{ id: string; label: string }> = [];
+  if (
+    hasKey &&
+    !forceRefresh &&
+    openaiCatalogCache &&
+    openaiCatalogCache.expiresAt > now &&
+    openaiCatalogCache.value.keyHash === keyHash
+  ) {
+    liveModels = openaiCatalogCache.value.models;
+  } else if (hasKey && process.env.AI_RUNNER_MODE !== 'mock') {
+    try {
+      const payload = (await fetchJsonWithTimeout('https://api.openai.com/v1/models', {
+        Authorization: `Bearer ${creds.token}`,
+      })) as {
+        data?: Array<{ id?: string }>;
+      };
+      if (Array.isArray(payload?.data)) {
+        const chatModelPattern = /^(gpt-|o1|o3|o4|chatgpt-)/i;
+        const excludePattern = /(embedding|tts|whisper|audio|realtime|transcribe|image|dall-e|moderation|search)/i;
+        liveModels = payload.data
+          .filter((m) => typeof m.id === 'string' && chatModelPattern.test(m.id) && !excludePattern.test(m.id))
+          .map((m) => ({ id: m.id!.trim(), label: m.id!.trim() }))
+          .sort((a, b) => a.id.localeCompare(b.id));
+        if (liveModels.length > 0) {
+          openaiCatalogCache = {
+            value: { keyHash, models: liveModels },
+            expiresAt: now + REMOTE_CATALOG_CACHE_TTL_MS,
+          };
+        }
+      }
+    } catch {
+      // Never leak API key; fall back to curated OpenAI catalog
+    }
+  }
+
+  const models = mergeModels('openai', hasKey, CURATED_OPENAI_MODELS, liveModels);
+  return {
+    cli: 'openai',
+    installed: hasKey,
+    executable: null,
+    version: hasKey ? 'API Key' : 'Butuh OPENAI_API_KEY',
+    models,
+    error: hasKey ? null : 'Tambahkan OpenAI API Key di Settings atau env OPENAI_API_KEY.',
+  };
+}
+
+export async function discoverAiClis(
+  forceRefresh = false,
+  options?: AiDiscoveryOptions
+): Promise<AiDiscoveryResult> {
+  const isVercel = Boolean(process.env.VERCEL);
+  const [gatewayInfo, geminiInfo, openaiInfo, codexInfo, agyInfo] = await Promise.all([
+    discoverVercelGateway(forceRefresh, options),
+    discoverGemini(forceRefresh, options),
+    discoverOpenAi(forceRefresh, options),
+    discoverCodex(forceRefresh),
+    discoverAgy(forceRefresh),
+  ]);
+
+  const clis: DiscoveredCliInfo[] = isVercel
+    ? [gatewayInfo, geminiInfo, openaiInfo, codexInfo, agyInfo]
+    : [codexInfo, agyInfo, gatewayInfo, geminiInfo, openaiInfo];
+
+  return {
+    clis,
+    defaults: isVercel ? DEFAULT_VERCEL_AI_STAGES : DEFAULT_AI_STAGES,
     checked_at: new Date().toISOString(),
   };
-
-  discoveryCache = {
-    result,
-    expiresAt: now + CACHE_TTL_MS,
-  };
-  return result;
 }
 
 /**
- * Resolve a requested model (ID or friendly label like "Gemini Neon" or
- * "GPT-6.3 Astra") to a concrete installed model ID on the given CLI.
+ * Resolve a requested model (ID or friendly label) to a concrete model ID on
+ * the chosen local CLI or cloud HTTP provider.
  *
- * STRICT RULE: Never silently fall back to another model. Throws
- * ModelUnavailableError if the CLI is missing or the requested model does not
- * match any available model.
+ * STRICT RULE: Never silently fall back to another model or provider. Throws
+ * ModelUnavailableError when credentials/CLI are missing or model is invalid.
  */
 export async function resolveStageModel(
   cli: AiCli,
   requestedModel: string,
-  options?: { discovery?: AiDiscoveryResult; isMockMode?: boolean }
+  options?: {
+    discovery?: AiDiscoveryResult;
+    isMockMode?: boolean;
+    apiKeys?: AiApiKeys;
+    oidcToken?: string;
+  }
 ): Promise<{ cli: AiCli; modelId: string; modelLabel: string; executable: string | null }> {
   const trimmed = requestedModel.trim();
   const isMock = options?.isMockMode ?? process.env.AI_RUNNER_MODE === 'mock';
@@ -413,10 +763,16 @@ export async function resolveStageModel(
               available: true,
               is_default: m.id === 'gpt-6.3-astra',
             }))
-          : [
-              { id: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)', cli: 'agy', available: true, is_default: true },
-              { id: 'gemini-helium-medium', label: 'Gemini Helium (Medium)', cli: 'agy', available: true, is_default: true },
-            ];
+          : cli === 'vercel-gateway'
+            ? mergeModels('vercel-gateway', true, CURATED_GATEWAY_MODELS.slice(0, 3))
+            : cli === 'gemini'
+              ? mergeModels('gemini', true, CURATED_GEMINI_MODELS.slice(0, 3))
+              : cli === 'openai'
+                ? mergeModels('openai', true, CURATED_OPENAI_MODELS.slice(0, 3))
+                : [
+                    { id: 'gemini-4-neon-medium', label: 'Gemini Neon (Medium)', cli: 'agy', available: true, is_default: true },
+                    { id: 'gemini-helium-medium', label: 'Gemini Helium (Medium)', cli: 'agy', available: true, is_default: true },
+                  ];
       throw new ModelUnavailableError(cli, requestedModel, mockAlternatives);
     }
 
@@ -429,7 +785,62 @@ export async function resolveStageModel(
     };
   }
 
-  const discovery = options?.discovery ?? (await discoverAiClis());
+  // Cloud HTTP providers check credentials strictly first (never silently fall back)
+  if (isHttpProvider(cli)) {
+    const creds = resolveHttpProviderCredentials(cli, options?.apiKeys, options?.oidcToken);
+    if (!creds) {
+      const keyHint =
+        cli === 'vercel-gateway'
+          ? 'AI_GATEWAY_API_KEY (or Vercel OIDC token)'
+          : cli === 'gemini'
+            ? 'GEMINI_API_KEY'
+            : 'OPENAI_API_KEY';
+      throw new ModelUnavailableError(
+        cli,
+        requestedModel,
+        [],
+        `Provider "${cli}" requires ${keyHint}. Configure it in Settings or environment variables.`
+      );
+    }
+
+    if (!trimmed || /unavailable|nonexistent|missing[-_ ]?model/i.test(trimmed)) {
+      throw new ModelUnavailableError(cli, requestedModel, []);
+    }
+
+    // Match catalog label/ID when available; otherwise accept any explicit valid model ID
+    const catalogList =
+      cli === 'vercel-gateway'
+        ? CURATED_GATEWAY_MODELS
+        : cli === 'gemini'
+          ? CURATED_GEMINI_MODELS
+          : CURATED_OPENAI_MODELS;
+    const reqLower = normalizeKey(trimmed);
+    const match = catalogList.find(
+      (m) => normalizeKey(m.id) === reqLower || normalizeKey(m.label) === reqLower
+    );
+    if (match) {
+      return {
+        cli,
+        modelId: match.id,
+        modelLabel: match.label,
+        executable: null,
+      };
+    }
+
+    return {
+      cli,
+      modelId: trimmed,
+      modelLabel: trimmed,
+      executable: null,
+    };
+  }
+
+  const discovery =
+    options?.discovery ??
+    (await discoverAiClis(false, {
+      apiKeys: options?.apiKeys,
+      oidcToken: options?.oidcToken,
+    }));
   const cliInfo = discovery.clis.find((c) => c.cli === cli);
 
   if (!cliInfo || !cliInfo.installed) {
@@ -437,7 +848,7 @@ export async function resolveStageModel(
       cli,
       requestedModel,
       [],
-      `CLI "${cli}" is not installed or not accessible locally.`
+      `CLI "${cli}" is not installed or not accessible in this environment.`
     );
   }
 

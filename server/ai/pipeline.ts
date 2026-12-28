@@ -258,7 +258,8 @@ async function runStageExtract(
 
   if (ctx.application.source_type === 'screenshot' || ctx.application.screenshot_path) {
     const imgPath = ctx.application.screenshot_path ?? ctx.application.source_value;
-    if (!imgPath || (process.env.AI_RUNNER_MODE !== 'mock' && !existsSync(imgPath))) {
+    const isDataOrHttp = /^(data:image\/|https?:\/\/)/i.test(imgPath ?? '');
+    if (!imgPath || (!isDataOrHttp && process.env.AI_RUNNER_MODE !== 'mock' && !existsSync(imgPath))) {
       const err = new Error(`Screenshot file not found or unreadable: ${imgPath}`);
       (err as { code?: string }).code = 'unreadable';
       throw err;
@@ -295,6 +296,8 @@ async function runStageExtract(
     schemaName: 'ExtractedJob',
     imagePaths,
     webSearch: false,
+    apiKeys: ctx.settings.ai_api_keys,
+    oidcToken: ctx.oidcToken,
   });
 
   if (res.data.status === 'login_wall') {
@@ -344,6 +347,8 @@ async function runStageResearch(
       schemaName: 'CompanyResearch',
       webSearch: true,
       timeoutMs: 120_000,
+      apiKeys: ctx.settings.ai_api_keys,
+      oidcToken: ctx.oidcToken,
     });
 
     ctx.saveArtifact?.('company_research.json', res.data);
@@ -409,6 +414,8 @@ async function runStageWriteDocs(
     schema: TailoredDocsResultSchema,
     schemaName: 'TailoredDocsResult',
     timeoutMs: 240_000,
+    apiKeys: ctx.settings.ai_api_keys,
+    oidcToken: ctx.oidcToken,
   });
 
   const cvVersion = await ctx.callbacks.onSaveDoc({
@@ -562,6 +569,8 @@ export async function runMotivationLetter(
       }),
       schema: MotivationLetterSchema,
       schemaName: 'MotivationLetter',
+      apiKeys: ctx.settings.ai_api_keys,
+      oidcToken: ctx.oidcToken,
     });
 
     const saved = (await ctx.callbacks.onSaveDoc({
@@ -625,6 +634,8 @@ export async function runIterate(
       }),
       schema: IterateFeedbackSchema,
       schemaName: 'IterateFeedback',
+      apiKeys: ctx.settings.ai_api_keys,
+      oidcToken: ctx.oidcToken,
     });
 
     const run = await ctx.callbacks.onSaveIterateRun({
@@ -712,6 +723,8 @@ export async function runApplySelected(
       schema: ApplyRevisionResultSchema,
       schemaName: 'ApplyRevisionResult',
       timeoutMs: 240_000,
+      apiKeys: ctx.settings.ai_api_keys,
+      oidcToken: ctx.oidcToken,
     });
 
     const cvVersion = (await ctx.callbacks.onSaveDoc({
@@ -788,6 +801,8 @@ export async function runContactResearch(
       schemaName: 'ContactsResult',
       webSearch: true,
       timeoutMs: 120_000,
+      apiKeys: ctx.settings.ai_api_keys,
+      oidcToken: ctx.oidcToken,
     });
 
     // Extra guardrail: drop entries missing source_url
@@ -847,6 +862,8 @@ export async function runFollowUpDrafts(
       }),
       schema: FollowUpDraftsSchema,
       schemaName: 'FollowUpDrafts',
+      apiKeys: ctx.settings.ai_api_keys,
+      oidcToken: ctx.oidcToken,
     });
 
     const saved = await ctx.callbacks.onSaveFollowUpDraft({

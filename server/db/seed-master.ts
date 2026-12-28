@@ -5,6 +5,7 @@ import YAML from 'yaml';
 import {
   DEFAULT_AI_STAGES,
   DEFAULT_CONTACT_PREFERENCES,
+  DEFAULT_VERCEL_AI_STAGES,
   DEFAULT_WRITING_STYLE,
   FullPortfolioDataSchema,
   TailoredCvSchema,
@@ -178,7 +179,12 @@ export function getDefaultSettings(): AppSettings {
       app_password: '',
       from_name: 'Nicholas Yuwito',
     },
-    ai_stages: { ...DEFAULT_AI_STAGES },
+    ai_stages: process.env.VERCEL ? { ...DEFAULT_VERCEL_AI_STAGES } : { ...DEFAULT_AI_STAGES },
+    ai_api_keys: {
+      vercel_gateway_key: '',
+      gemini_api_key: '',
+      openai_api_key: '',
+    },
   };
 }
 

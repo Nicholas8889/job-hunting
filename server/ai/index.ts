@@ -1,14 +1,20 @@
 import type { AiEngineModule } from '../../shared/types.js';
 import {
   clearDiscoveryCache,
+  CURATED_GATEWAY_MODELS,
+  CURATED_GEMINI_MODELS,
+  CURATED_OPENAI_MODELS,
   discoverAiClis,
   findExecutable,
+  isHttpProvider,
   isModelUnavailableText,
   MODEL_ALIASES,
   ModelUnavailableError,
   parseAgyModelsOutput,
+  resolveHttpProviderCredentials,
   resolveStageModel,
 } from './discovery.js';
+import type { HttpAiCli, HttpProviderCredentials, LocalAiCli } from './discovery.js';
 import {
   buildApplyRevisionPrompt,
   buildCompanyResearchPrompt,
@@ -28,13 +34,16 @@ import {
 import {
   buildAgyArgs,
   buildCodexArgs,
+  buildHttpChatRequest,
   buildSanitizedEnv,
   createJsonSchemaForCli,
   parseJsonOutput,
+  redactSecrets,
+  runHttpStructuredAi,
   runStructuredAi,
   setMockAiRunner,
 } from './runner.js';
-import type { AiRunnerFn, AiStageRequest, AiStageResult } from './runner.js';
+import type { AiRunnerFn, AiStageRequest, AiStageResult, HttpChatRequestSpec } from './runner.js';
 import {
   fetchJobUrl,
   runApplySelected,
@@ -71,17 +80,25 @@ export {
   // Discovery helpers
   ModelUnavailableError,
   MODEL_ALIASES,
+  CURATED_GATEWAY_MODELS,
+  CURATED_GEMINI_MODELS,
+  CURATED_OPENAI_MODELS,
   clearDiscoveryCache,
   findExecutable,
+  isHttpProvider,
   isModelUnavailableText,
   parseAgyModelsOutput,
+  resolveHttpProviderCredentials,
   resolveStageModel,
   // Runner helpers
   buildCodexArgs,
   buildAgyArgs,
+  buildHttpChatRequest,
   buildSanitizedEnv,
   createJsonSchemaForCli,
   parseJsonOutput,
+  redactSecrets,
+  runHttpStructuredAi,
   runStructuredAi,
   setMockAiRunner,
   // Prompt helpers
@@ -103,4 +120,4 @@ export {
   fetchJobUrl,
 };
 
-export type { AiRunnerFn, AiStageRequest, AiStageResult };
+export type { AiRunnerFn, AiStageRequest, AiStageResult, HttpAiCli, HttpChatRequestSpec, HttpProviderCredentials, LocalAiCli };

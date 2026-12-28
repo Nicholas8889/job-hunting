@@ -137,7 +137,10 @@ export function OverviewTab({
               disabled={busy}
               onClick={handleRetry}
             >
-              <RefreshCw size={13} /> Retry tahap gagal
+              <RefreshCw size={13} />{' '}
+              {app.error_code === 'model_unavailable' && modelOverride
+                ? 'Retry dengan model ini'
+                : 'Retry tahap gagal'}
             </button>
             {app.error_code === 'unreadable' && (
               <>

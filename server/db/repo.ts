@@ -104,8 +104,12 @@ export class JobHuntingRepo {
         ...(saved.smtp ?? {}),
       },
       ai_stages: {
-        ...DEFAULT_AI_STAGES,
+        ...defaults.ai_stages,
         ...(saved.ai_stages ?? {}),
+      },
+      ai_api_keys: {
+        ...defaults.ai_api_keys,
+        ...(saved.ai_api_keys ?? {}),
       },
     };
   }
@@ -115,6 +119,7 @@ export class JobHuntingRepo {
     contact_preferences?: string;
     smtp?: Partial<AppSettings['smtp']>;
     ai_stages?: Partial<AppSettings['ai_stages']>;
+    ai_api_keys?: Partial<AppSettings['ai_api_keys']>;
   }): Promise<AppSettings> {
     const current = await this.getSettings();
     const merged: AppSettings = {
@@ -127,6 +132,10 @@ export class JobHuntingRepo {
       ai_stages: {
         ...current.ai_stages,
         ...(patch.ai_stages ?? {}),
+      },
+      ai_api_keys: {
+        ...current.ai_api_keys,
+        ...(patch.ai_api_keys ?? {}),
       },
     };
     const now = new Date().toISOString();
