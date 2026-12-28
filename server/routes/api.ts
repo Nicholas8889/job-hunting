@@ -1,0 +1,1151 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { Hono } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import { cors } from 'hono/cors';
+import type {
+  AiEngineModule,
+  AiPipelineCallbacks,
+  AiPipelineContext,
+  AiStageConfig,
+  DocumentVersionRecord,
+  ErrorCode,
+  MasterSnapshot,
+  PdfEngineModule,
+  PortfolioOverrides,
+  TailoredCv,
+} from '../../shared/types.js';
+import {
+  ApplySelectedRequestSchema,
+  AuthLoginRequestSchema,
+  AuthSetupRequestSchema,
+  CreateApplicationRequestSchema,
+  DocTypeSchema,
+  MarkAppliedSchema,
+  PartialAppSettingsSchema,
+  RescheduleEmailRequestSchema,
+  RetryStageRequestSchema,
+  RunIterateRequestSchema,
+  SaveDocumentSchema,
+  SaveFollowUpDraftSchema,
+  ScheduleEmailRequestSchema,
+  TestSmtpRequestSchema,
+  UpdateApplicationStatusSchema,
+  UpdateMasterDocumentsSchema,
+} from '../../shared/schemas.js';
+import {
+  AUTH_COOKIE_NAME,
+  AuthError,
+  buildClearSessionCookie,
+  buildSessionCookie,
+  parseCookieHeader,
+  type AuthService,
+} from '../auth/auth.js';
+import type { JobHuntingRepo } from '../db/repo.js';
+import type { EmailScheduler } from '../mail/scheduler.js';
+import { testSmtpConnection } from '../mail/scheduler.js';
+import { sseHub } from '../sse.js';
+import {
+  getMasterPdfOutputPath,
+  getPdfOutputPath,
+  parseDataUrl,
+  saveJsonArtifact,
+  saveSourceScreenshot,
+} from '../storage/files.js';
+
+export interface ApiDependencies {
+  repo: JobHuntingRepo;
+  scheduler: EmailScheduler;
+  auth: AuthService;
+  aiEngine: AiEngineModule;
+  pdfEngine: PdfEngineModule;
+}
+
+function getErrorCodeFromError(err: unknown): ErrorCode {
+  if (err && typeof err === 'object') {
+    const rec = err as { error_code?: string; code?: string; name?: string };
+    const code = rec.error_code ?? rec.code;
+    if (
+      code === 'login_wall' ||
+      code === 'unreadable' ||
+      code === 'model_unavailable' ||
+      code === 'generic'
+    ) {
+      return code;
+    }
+    if (rec.name === 'ModelUnavailableError') return 'model_unavailable';
+  }
+  return 'generic';
+}
+
+function getSafeFilenamePart(value: string): string {
+  return value
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40) || 'application';
+}
+
+function isValidLocalPath(p: string): boolean {
+  return Boolean(p && fs.existsSync(p));
+}
+
+function extractSessionToken(cookieHeader: string | undefined, authHeader: string | undefined): string | null {
+  const cookies = parseCookieHeader(cookieHeader);
+  if (cookies[AUTH_COOKIE_NAME]) {
+    return cookies[AUTH_COOKIE_NAME];
+  }
+  if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim() || null;
+  }
+  return null;
+}
+
+function isHttpsRequest(protoHeader: string | undefined, url: string): boolean {
+  if (protoHeader && protoHeader.split(',')[0].trim().toLowerCase() === 'https') {
+    return true;
+  }
+  return url.startsWith('https://');
+}
+
+export function createApiApp(deps: ApiDependencies): Hono {
+  const { repo, scheduler, auth, aiEngine, pdfEngine } = deps;
+  const app = new Hono();
+
+  // Track per-application background job queues to avoid race conditions
+  const appQueues = new Map<string, Promise<void>>();
+
+  function enqueueAppJob(
+    appId: string,
+    stageName: string,
+    task: () => Promise<void>
+  ): void {
+    const prev = appQueues.get(appId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {
+        // Keep queue alive even after a prior failed job
+      })
+      .then(async () => {
+        try {
+          await task();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const errorCode = getErrorCodeFromError(err);
+          const existing = await repo.getApplication(appId);
+          if (existing) {
+            const updated = await repo.updateApplication(appId, {
+              substatus: 'error',
+              error_stage: existing.error_stage || stageName,
+              error_code: errorCode,
+              error_message: message,
+              activity_text: null,
+            });
+            const log = await repo.addActivityLog(appId, `Kendala (${stageName}): ${message}`);
+            sseHub.emit('application:updated', updated, appId);
+            sseHub.emit('activity:added', log, appId);
+          }
+        }
+      });
+    appQueues.set(appId, next);
+  }
+
+  async function buildAiContext(appId: string): Promise<AiPipelineContext> {
+    const application = await repo.getApplication(appId);
+    if (!application) throw new Error('Application not found');
+
+    const [snapshot, masterDocs, settings, latestCv, latestPortfolio, runs, contacts] =
+      await Promise.all([
+        repo.getApplicationMasterSnapshot(appId),
+        repo.getMasterDocuments(),
+        repo.getSettings(),
+        repo.getLatestDocument<TailoredCv>(appId, 'cv'),
+        repo.getLatestDocument<PortfolioOverrides>(appId, 'portfolio'),
+        repo.listIterateRuns(appId),
+        repo.listContacts(appId),
+      ]);
+
+    const masterSnapshot: MasterSnapshot = snapshot ?? {
+      master_cv: masterDocs.master_cv,
+      master_fact_bank: masterDocs.master_fact_bank,
+      master_portfolio: masterDocs.master_portfolio,
+    };
+
+    const callbacks: AiPipelineCallbacks = {
+      async onStatus(patch) {
+        const updated = await repo.updateApplication(appId, patch);
+        sseHub.emit('application:updated', updated, appId);
+      },
+      async onLog(message) {
+        const log = await repo.addActivityLog(appId, message);
+        sseHub.emit('activity:added', log, appId);
+      },
+      async onSaveDoc({ doc_type, content, created_by }) {
+        const saved = await repo.saveDocumentVersion({
+          application_id: appId,
+          doc_type,
+          content,
+          created_by,
+        });
+        sseHub.emit('documents:updated', { doc_type, version: saved }, appId);
+        return saved;
+      },
+      async onSaveIterateRun({ cli, model, feedback }) {
+        const run = await repo.saveIterateRun({
+          application_id: appId,
+          cli,
+          model,
+          feedback,
+        });
+        sseHub.emit('iterate:completed', run, appId);
+        return run;
+      },
+      async onMarkFeedbackApplied(itemIds) {
+        const latestRun = (await repo.listIterateRuns(appId))[0];
+        await repo.markFeedbackItemsApplied(itemIds, latestRun?.id);
+      },
+      async onSaveContacts(nextContacts) {
+        const saved = await repo.replaceContacts(appId, nextContacts);
+        sseHub.emit('contacts:updated', saved, appId);
+        return saved;
+      },
+      async onSaveFollowUpDraft({ contact_id, drafts }) {
+        const saved = await repo.saveFollowUpDraft({
+          application_id: appId,
+          contact_id,
+          drafts,
+        });
+        sseHub.emit('followup:updated', saved, appId);
+        return saved;
+      },
+      onEmit(type, payload) {
+        sseHub.emit(type, payload, appId);
+      },
+    };
+
+    return {
+      application,
+      masterSnapshot,
+      settings,
+      latestCv,
+      latestPortfolio,
+      latestIterateRun: runs[0] ?? null,
+      contacts,
+      callbacks,
+      saveArtifact(filename, data) {
+        return saveJsonArtifact(application.slug, filename, data);
+      },
+    };
+  }
+
+  app.use('/api/*', cors({ credentials: true, origin: (origin) => origin || '*' }));
+
+  /* ------------------------------------------------------------------------
+   * Public Health & Auth Endpoints
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/health', (c) => {
+    return c.json({ ok: true, timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/auth/status', async (c) => {
+    const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+    const [initialized, user, rateLimit] = await Promise.all([
+      auth.isInitialized(),
+      auth.verifySession(token),
+      auth.getRateLimitState(),
+    ]);
+    return c.json({
+      initialized,
+      authenticated: Boolean(user),
+      user,
+      rate_limit: rateLimit,
+    });
+  });
+
+  app.post('/api/auth/setup', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = AuthSetupRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid setup input' }, 400);
+    }
+
+    try {
+      const result = await auth.setup(parsed.data.username, parsed.data.password);
+      const secure = isHttpsRequest(c.req.header('x-forwarded-proto'), c.req.url);
+      c.header('Set-Cookie', buildSessionCookie(result.sessionToken, secure));
+      return c.json({ user: result.user, rate_limit: result.rateLimit }, 201);
+    } catch (err) {
+      if (err instanceof AuthError) {
+        return c.json({ error: err.message, rate_limit: err.rateLimit }, err.status);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Setup failed' }, 500);
+    }
+  });
+
+  app.post('/api/auth/login', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = AuthLoginRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid login input' }, 400);
+    }
+
+    try {
+      const result = await auth.login(parsed.data.username, parsed.data.password);
+      const secure = isHttpsRequest(c.req.header('x-forwarded-proto'), c.req.url);
+      c.header('Set-Cookie', buildSessionCookie(result.sessionToken, secure));
+      return c.json({ user: result.user, rate_limit: result.rateLimit });
+    } catch (err) {
+      if (err instanceof AuthError) {
+        const payload: Record<string, unknown> = {
+          error: err.message,
+          rate_limit: err.rateLimit,
+        };
+        if (err.rateLimit?.locked_until) {
+          payload.locked_until = err.rateLimit.locked_until;
+          payload.retry_after_seconds = err.rateLimit.retry_after_seconds;
+        }
+        return c.json(payload, err.status);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Login failed' }, 500);
+    }
+  });
+
+  app.post('/api/auth/logout', async (c) => {
+    const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+    await auth.logout(token);
+    const secure = isHttpsRequest(c.req.header('x-forwarded-proto'), c.req.url);
+    c.header('Set-Cookie', buildClearSessionCookie(secure));
+    return c.json({ ok: true });
+  });
+
+  /* ------------------------------------------------------------------------
+   * Auth Guard Middleware — protects ALL remaining /api/* routes (incl. SSE & PDFs)
+   * ------------------------------------------------------------------------ */
+
+  app.use('/api/*', async (c, next) => {
+    const p = c.req.path;
+    if (p === '/api/health' || p.startsWith('/api/auth/')) {
+      return next();
+    }
+    const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+    const user = await auth.verifySession(token);
+    if (!user) {
+      return c.json({ error: 'Unauthorized — silakan login terlebih dahulu.' }, 401);
+    }
+    return next();
+  });
+
+  /* ------------------------------------------------------------------------
+   * SSE Real-Time Events
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/events', (c) => {
+    return streamSSE(c, async (stream) => {
+      await stream.writeSSE({
+        event: 'connected',
+        data: JSON.stringify({
+          type: 'connected',
+          payload: { ok: true },
+          timestamp: new Date().toISOString(),
+        }),
+      });
+
+      const unsubscribe = sseHub.subscribe((event) => {
+        void stream
+          .writeSSE({
+            event: event.type,
+            data: JSON.stringify(event),
+          })
+          .catch(() => {
+            unsubscribe();
+          });
+      });
+
+      let closed = false;
+      stream.onAbort(() => {
+        closed = true;
+        unsubscribe();
+      });
+
+      // Keepalive heartbeat every 20s
+      while (!closed) {
+        await stream.sleep(20000);
+        if (closed) break;
+        try {
+          await stream.writeSSE({
+            event: 'ping',
+            data: JSON.stringify({ t: Date.now() }),
+          });
+        } catch {
+          break;
+        }
+      }
+      unsubscribe();
+    });
+  });
+
+  /* ------------------------------------------------------------------------
+   * Applications CRUD & Lifecycle
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/applications', async (c) => {
+    return c.json({ applications: await repo.listApplications() });
+  });
+
+  app.post('/api/applications', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+    let sourceType: 'link' | 'screenshot' = 'link';
+    let sourceUrl = '';
+    let screenshotBuffer: Buffer | null = null;
+    let screenshotFilename = 'screenshot.png';
+    let aiOverride: AiStageConfig | undefined;
+
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await c.req.formData();
+      const rawType = String(formData.get('source_type') ?? '');
+      const rawUrl = String(formData.get('source_url') ?? '').trim();
+      const rawOverride = formData.get('ai_override');
+      const fileEntry = formData.get('screenshot') ?? formData.get('file');
+
+      if (fileEntry && typeof fileEntry !== 'string') {
+        sourceType = 'screenshot';
+        screenshotFilename = fileEntry.name || 'screenshot.png';
+        const ab = await fileEntry.arrayBuffer();
+        screenshotBuffer = Buffer.from(ab);
+      } else if (rawType === 'screenshot') {
+        return c.json({ error: 'File screenshot wajib diunggah.' }, 400);
+      } else {
+        sourceType = 'link';
+        sourceUrl = rawUrl;
+      }
+
+      if (typeof rawOverride === 'string' && rawOverride.trim()) {
+        try {
+          const parsed = JSON.parse(rawOverride) as { cli?: string; model?: string };
+          if ((parsed.cli === 'codex' || parsed.cli === 'agy') && parsed.model) {
+            aiOverride = { cli: parsed.cli, model: parsed.model };
+          }
+        } catch {
+          return c.json({ error: 'Invalid ai_override JSON' }, 400);
+        }
+      }
+    } else {
+      const body = await c.req.json().catch(() => null);
+      const parsed = CreateApplicationRequestSchema.safeParse(body);
+      if (!parsed.success) {
+        return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid request' }, 400);
+      }
+      sourceType = parsed.data.source_type;
+      sourceUrl = parsed.data.source_url?.trim() ?? '';
+      aiOverride = parsed.data.ai_override;
+
+      if (sourceType === 'screenshot' && parsed.data.screenshot_data_url) {
+        try {
+          const img = parseDataUrl(parsed.data.screenshot_data_url);
+          screenshotBuffer = img.buffer;
+          screenshotFilename = parsed.data.screenshot_filename || `screenshot${img.ext}`;
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : 'Invalid image' }, 400);
+        }
+      }
+    }
+
+    if (sourceType === 'link' && !sourceUrl) {
+      return c.json({ error: 'Link lowongan wajib diisi.' }, 400);
+    }
+    if (sourceType === 'screenshot' && !screenshotBuffer) {
+      return c.json({ error: 'File screenshot wajib diunggah.' }, 400);
+    }
+
+    const application = await repo.createApplication({
+      source_type: sourceType,
+      source_value: sourceType === 'link' ? sourceUrl : screenshotFilename,
+    });
+
+    let finalApp = application;
+    if (screenshotBuffer) {
+      const savedPath = saveSourceScreenshot(application.slug, screenshotFilename, screenshotBuffer);
+      finalApp = await repo.updateApplication(application.id, {
+        screenshot_path: savedPath,
+        source_value: screenshotFilename,
+      });
+    }
+
+    const initialRunning = await repo.updateApplication(finalApp.id, {
+      substatus: 'running',
+      activity_text: 'Memulai pemrosesan lowongan…',
+      error_code: null,
+      error_message: null,
+      error_stage: null,
+    });
+
+    sseHub.emit('application:created', initialRunning, initialRunning.id);
+
+    enqueueAppJob(initialRunning.id, 'extract_research', async () => {
+      const ctx = await buildAiContext(initialRunning.id);
+      await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
+    });
+
+    return c.json({ application: initialRunning }, 201);
+  });
+
+  app.get('/api/applications/:id', async (c) => {
+    const detail = await repo.getApplicationDetail(c.req.param('id'));
+    if (!detail) return c.json({ error: 'Application not found' }, 404);
+    return c.json(detail);
+  });
+
+  app.delete('/api/applications/:id', async (c) => {
+    const ok = await repo.deleteApplication(c.req.param('id'));
+    if (!ok) return c.json({ error: 'Application not found' }, 404);
+    return c.json({ ok: true });
+  });
+
+  // Upload replacement screenshot (e.g. login_wall recovery on the same row)
+  app.post('/api/applications/:id/screenshot', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const contentType = c.req.header('content-type') ?? '';
+    let buffer: Buffer | null = null;
+    let filename = 'screenshot.png';
+    let aiOverride: AiStageConfig | undefined;
+
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await c.req.formData();
+      const fileEntry = formData.get('screenshot') ?? formData.get('file');
+      if (fileEntry && typeof fileEntry !== 'string') {
+        filename = fileEntry.name || 'screenshot.png';
+        buffer = Buffer.from(await fileEntry.arrayBuffer());
+      }
+      const rawOverride = formData.get('ai_override');
+      if (typeof rawOverride === 'string' && rawOverride.trim()) {
+        try {
+          const parsed = JSON.parse(rawOverride) as AiStageConfig;
+          if ((parsed.cli === 'codex' || parsed.cli === 'agy') && parsed.model) {
+            aiOverride = parsed;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    } else {
+      const body = (await c.req.json().catch(() => null)) as {
+        screenshot_data_url?: string;
+        screenshot_filename?: string;
+        ai_override?: AiStageConfig;
+      } | null;
+      if (body?.screenshot_data_url) {
+        const img = parseDataUrl(body.screenshot_data_url);
+        buffer = img.buffer;
+        filename = body.screenshot_filename || `screenshot${img.ext}`;
+      }
+      aiOverride = body?.ai_override;
+    }
+
+    if (!buffer) {
+      return c.json({ error: 'File screenshot wajib diunggah.' }, 400);
+    }
+
+    const savedPath = saveSourceScreenshot(existing.slug, filename, buffer);
+    const updated = await repo.updateApplication(appId, {
+      screenshot_path: savedPath,
+      substatus: 'running',
+      activity_text: 'Membaca screenshot pengganti…',
+      error_code: null,
+      error_message: null,
+      error_stage: null,
+    });
+    const log = await repo.addActivityLog(appId, 'Screenshot pengganti diunggah');
+    sseHub.emit('application:updated', updated, appId);
+    sseHub.emit('activity:added', log, appId);
+
+    enqueueAppJob(appId, 'extract_research', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
+    });
+
+    return c.json({ application: updated });
+  });
+
+  app.post('/api/applications/:id/retry', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = RetryStageRequestSchema.safeParse(body);
+    const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
+
+    const updated = await repo.updateApplication(appId, {
+      substatus: 'running',
+      activity_text: 'Mengulang tahap yang gagal…',
+      error_code: null,
+      error_message: null,
+    });
+    const log = await repo.addActivityLog(appId, `Retry dijalankan (${existing.error_stage || existing.stage})`);
+    sseHub.emit('application:updated', updated, appId);
+    sseHub.emit('activity:added', log, appId);
+
+    enqueueAppJob(appId, existing.error_stage || 'extract_research', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.retryFailedStage(ctx, aiOverride);
+    });
+
+    return c.json({ ok: true, application: updated });
+  });
+
+  app.patch('/api/applications/:id/status', async (c) => {
+    const appId = c.req.param('id');
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateApplicationStatusSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid status' }, 400);
+    }
+
+    try {
+      const updated = await repo.updateManualStatus(
+        appId,
+        parsed.data.stage,
+        parsed.data.outcome ?? null
+      );
+      sseHub.emit('application:updated', updated, appId);
+      const logs = await repo.listActivityLogs(appId);
+      if (logs[0]) sseHub.emit('activity:added', logs[0], appId);
+      return c.json({ application: updated });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Failed to update status' }, 400);
+    }
+  });
+
+  /* ------------------------------------------------------------------------
+   * Documents, Motivation Letter, Iterate & Apply Selected
+   * ------------------------------------------------------------------------ */
+
+  app.put('/api/applications/:id/documents/:docType', async (c) => {
+    const appId = c.req.param('id');
+    const docTypeParsed = DocTypeSchema.safeParse(c.req.param('docType'));
+    if (!docTypeParsed.success) {
+      return c.json({ error: 'Invalid docType' }, 400);
+    }
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = SaveDocumentSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid document payload' }, 400);
+    }
+
+    const version = await repo.saveDocumentVersion({
+      application_id: appId,
+      doc_type: docTypeParsed.data,
+      content: parsed.data.content,
+      created_by: 'manual_edit',
+    });
+
+    const labelMap = {
+      cv: 'CV',
+      portfolio: 'Portfolio',
+      motivation_letter: 'Motivation Letter',
+    };
+    const log = await repo.addActivityLog(
+      appId,
+      `${labelMap[docTypeParsed.data]} diedit manual (v${version.version_num})`
+    );
+    sseHub.emit('documents:updated', { doc_type: docTypeParsed.data, version }, appId);
+    sseHub.emit('activity:added', log, appId);
+
+    return c.json({ version });
+  });
+
+  app.post('/api/applications/:id/motivation-letter', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = RunIterateRequestSchema.safeParse(body);
+    const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
+
+    const updated = await repo.updateApplication(appId, {
+      substatus: 'running',
+      activity_text: 'Membuat Motivation Letter…',
+      error_code: null,
+      error_message: null,
+    });
+    sseHub.emit('application:updated', updated, appId);
+
+    enqueueAppJob(appId, 'motivation_letter', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.runMotivationLetter(ctx, aiOverride);
+      const after = await repo.updateApplication(appId, {
+        substatus: existing.stage === 'review' ? 'waiting' : 'idle',
+        waiting_action: existing.stage === 'review' ? 'Review dokumen' : existing.waiting_action,
+        activity_text: null,
+      });
+      sseHub.emit('application:updated', after, appId);
+    });
+
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/applications/:id/iterate', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = RunIterateRequestSchema.safeParse(body);
+    const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
+
+    const updated = await repo.updateApplication(appId, {
+      substatus: 'running',
+      activity_text: 'Meninjau dokumen (Iterate)…',
+      error_code: null,
+      error_message: null,
+      error_stage: null,
+    });
+    sseHub.emit('application:updated', updated, appId);
+
+    enqueueAppJob(appId, 'iterate', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.runIterate(ctx, aiOverride);
+    });
+
+    return c.json({ ok: true });
+  });
+
+  app.patch('/api/applications/:id/feedback/:itemId', async (c) => {
+    const itemId = c.req.param('itemId');
+    const body = (await c.req.json().catch(() => null)) as { selected?: boolean } | null;
+    if (typeof body?.selected !== 'boolean') {
+      return c.json({ error: 'Field selected (boolean) is required' }, 400);
+    }
+    const item = await repo.setFeedbackItemSelected(itemId, body.selected);
+    if (!item) return c.json({ error: 'Feedback item not found' }, 404);
+    return c.json({ item });
+  });
+
+  app.post('/api/applications/:id/apply-selected', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = ApplySelectedRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid selection' }, 400);
+    }
+
+    const updated = await repo.updateApplication(appId, {
+      substatus: 'running',
+      activity_text: `Menerapkan ${parsed.data.selected_ids.length} saran terpilih…`,
+      error_code: null,
+      error_message: null,
+      error_stage: null,
+    });
+    sseHub.emit('application:updated', updated, appId);
+
+    enqueueAppJob(appId, 'apply_revision', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.runApplySelected(ctx, parsed.data.selected_ids, parsed.data.ai_override);
+    });
+
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/applications/:id/finalize', async (c) => {
+    const appId = c.req.param('id');
+    try {
+      const result = await repo.finalizeApplication(appId);
+      sseHub.emit('application:updated', result.application, appId);
+      sseHub.emit(
+        'documents:updated',
+        { finalized: true, cv: result.cvVersion, portfolio: result.portfolioVersion },
+        appId
+      );
+      const logs = await repo.listActivityLogs(appId);
+      if (logs[0]) sseHub.emit('activity:added', logs[0], appId);
+
+      // Automatically start public contact research in background
+      enqueueAppJob(appId, 'contact_research', async () => {
+        const ctx = await buildAiContext(appId);
+        await aiEngine.runContactResearch(ctx);
+      });
+
+      return c.json({ application: result.application });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Finalize failed' }, 400);
+    }
+  });
+
+  app.post('/api/applications/:id/mark-applied', async (c) => {
+    const appId = c.req.param('id');
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = MarkAppliedSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid date format' }, 400);
+    }
+
+    try {
+      const updated = await repo.markApplied(appId, parsed.data.applied_at);
+      sseHub.emit('application:updated', updated, appId);
+      const logs = await repo.listActivityLogs(appId);
+      if (logs[0]) sseHub.emit('activity:added', logs[0], appId);
+
+      // Prepare follow-up drafts automatically after Mark as Applied (non-blocking)
+      const contacts = await repo.listContacts(appId);
+      if (contacts.length > 0) {
+        enqueueAppJob(appId, 'followup_drafts', async () => {
+          const ctx = await buildAiContext(appId);
+          await aiEngine.runFollowUpDrafts(ctx, contacts[0].id);
+        });
+      }
+
+      return c.json({ application: updated });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Mark applied failed' }, 400);
+    }
+  });
+
+  /* ------------------------------------------------------------------------
+   * Contacts, Follow-up Drafts & Scheduled Emails
+   * ------------------------------------------------------------------------ */
+
+  app.post('/api/applications/:id/contacts/refresh', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = RunIterateRequestSchema.safeParse(body);
+    const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
+
+    enqueueAppJob(appId, 'contact_research', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.runContactResearch(ctx, aiOverride);
+    });
+
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/applications/:id/followup/generate', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      contact_id?: string | null;
+      ai_override?: AiStageConfig;
+    };
+
+    enqueueAppJob(appId, 'followup_drafts', async () => {
+      const ctx = await buildAiContext(appId);
+      await aiEngine.runFollowUpDrafts(ctx, body.contact_id ?? null, body.ai_override);
+    });
+
+    return c.json({ ok: true });
+  });
+
+  app.put('/api/applications/:id/followup', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = SaveFollowUpDraftSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid draft' }, 400);
+    }
+
+    const draft = await repo.saveFollowUpDraft({
+      application_id: appId,
+      contact_id: parsed.data.contact_id ?? null,
+      drafts: {
+        email_subject: parsed.data.email_subject,
+        email_body: parsed.data.email_body,
+        linkedin_message: parsed.data.linkedin_message,
+      },
+    });
+    sseHub.emit('followup:updated', draft, appId);
+    return c.json({ draft });
+  });
+
+  app.post('/api/applications/:id/emails/schedule', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const body = await c.req.json().catch(() => null);
+    const parsed = ScheduleEmailRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid schedule request' }, 400);
+    }
+
+    const scheduledMs = new Date(parsed.data.scheduled_at).getTime();
+    if (Number.isNaN(scheduledMs)) {
+      return c.json({ error: 'Tanggal dan jam jadwal tidak valid.' }, 400);
+    }
+
+    const email = await repo.createScheduledEmail({
+      application_id: appId,
+      contact_id: parsed.data.contact_id ?? null,
+      to_email: parsed.data.to_email,
+      subject: parsed.data.subject,
+      body: parsed.data.body,
+      scheduled_at: parsed.data.scheduled_at,
+    });
+
+    sseHub.emit('email:updated', email, appId);
+    const logs = await repo.listActivityLogs(appId);
+    if (logs[0]) sseHub.emit('activity:added', logs[0], appId);
+    return c.json({ email }, 201);
+  });
+
+  app.post('/api/emails/:emailId/cancel', async (c) => {
+    const emailId = c.req.param('emailId');
+    try {
+      const email = await repo.cancelScheduledEmail(emailId);
+      sseHub.emit('email:updated', email, email.application_id);
+      const logs = await repo.listActivityLogs(email.application_id);
+      if (logs[0]) sseHub.emit('activity:added', logs[0], email.application_id);
+      return c.json({ email });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Cancel failed' }, 400);
+    }
+  });
+
+  app.post('/api/emails/:emailId/reschedule', async (c) => {
+    const emailId = c.req.param('emailId');
+    const body = await c.req.json().catch(() => null);
+    const parsed = RescheduleEmailRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid reschedule request' }, 400);
+    }
+    try {
+      const email = await repo.rescheduleEmail(emailId, parsed.data);
+      sseHub.emit('email:updated', email, email.application_id);
+      const logs = await repo.listActivityLogs(email.application_id);
+      if (logs[0]) sseHub.emit('activity:added', logs[0], email.application_id);
+      return c.json({ email });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Reschedule failed' }, 400);
+    }
+  });
+
+  /* ------------------------------------------------------------------------
+   * PDF Export & Download Endpoints (No in-app iframe preview)
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/applications/:id/pdf/cv', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const versionParam = c.req.query('version');
+    const allCv = await repo.listDocuments<TailoredCv>(appId, 'cv');
+    const version = versionParam
+      ? allCv.find((d) => d.version_num === Number(versionParam)) ?? null
+      : allCv.find((d) => d.is_final) ?? allCv.at(-1) ?? null;
+
+    if (!version) {
+      return c.json({ error: 'CV belum tersedia untuk lamaran ini.' }, 404);
+    }
+
+    const outPath = getPdfOutputPath(existing.slug, 'cv', version.version_num, version.is_final);
+    try {
+      const exported = await pdfEngine.exportCvPdf(version.content, outPath);
+      await repo.setDocumentPdfPath(version.id, exported.path);
+      const pdfBytes = fs.readFileSync(exported.path);
+      const fileName = `CV_${getSafeFilenamePart(existing.company_name)}_${getSafeFilenamePart(existing.role_title)}_v${version.version_num}.pdf`;
+      return new Response(pdfBytes, {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${fileName}"`,
+          'Content-Length': String(pdfBytes.byteLength),
+        },
+      });
+    } catch (err) {
+      return c.json(
+        { error: `Gagal mengekspor PDF CV: ${err instanceof Error ? err.message : String(err)}` },
+        500
+      );
+    }
+  });
+
+  app.get('/api/applications/:id/pdf/portfolio', async (c) => {
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    if (!existing) return c.json({ error: 'Application not found' }, 404);
+
+    const versionParam = c.req.query('version');
+    const allPortfolio = await repo.listDocuments<PortfolioOverrides>(appId, 'portfolio');
+    const version: DocumentVersionRecord<PortfolioOverrides> | null = versionParam
+      ? allPortfolio.find((d) => d.version_num === Number(versionParam)) ?? null
+      : allPortfolio.find((d) => d.is_final) ?? allPortfolio.at(-1) ?? null;
+
+    if (!version) {
+      return c.json({ error: 'Portfolio belum tersedia untuk lamaran ini.' }, 404);
+    }
+
+    const outPath = getPdfOutputPath(
+      existing.slug,
+      'portfolio',
+      version.version_num,
+      version.is_final
+    );
+    try {
+      const exported = await pdfEngine.exportPortfolioPdf(version.content, outPath, false);
+      await repo.setDocumentPdfPath(version.id, exported.path);
+      const pdfBytes = fs.readFileSync(exported.path);
+      const fileName = `Portfolio_${getSafeFilenamePart(existing.company_name)}_${getSafeFilenamePart(existing.role_title)}_v${version.version_num}.pdf`;
+      return new Response(pdfBytes, {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': `attachment; filename="${fileName}"`,
+          'Content-Length': String(pdfBytes.byteLength),
+        },
+      });
+    } catch (err) {
+      return c.json(
+        { error: `Gagal mengekspor PDF Portfolio: ${err instanceof Error ? err.message : String(err)}` },
+        500
+      );
+    }
+  });
+
+  app.get('/api/master/pdf/cv', async (c) => {
+    const master = await repo.getMasterDocuments();
+    const outPath = getMasterPdfOutputPath('cv');
+    try {
+      const exported = await pdfEngine.exportCvPdf(master.master_cv, outPath);
+      const pdfBytes = fs.readFileSync(exported.path);
+      return new Response(pdfBytes, {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="Master_CV_Nicholas_Yuwito.pdf"',
+          'Content-Length': String(pdfBytes.byteLength),
+        },
+      });
+    } catch (err) {
+      return c.json(
+        { error: `Gagal mengekspor Master CV PDF: ${err instanceof Error ? err.message : String(err)}` },
+        500
+      );
+    }
+  });
+
+  app.get('/api/master/pdf/portfolio', async (c) => {
+    const master = await repo.getMasterDocuments();
+    const outPath = getMasterPdfOutputPath('portfolio');
+    try {
+      const exported = await pdfEngine.exportPortfolioPdf(master.master_portfolio, outPath, true);
+      const pdfBytes = fs.readFileSync(exported.path);
+      return new Response(pdfBytes, {
+        headers: {
+          'Content-Type': 'application/pdf',
+          'Content-Disposition': 'attachment; filename="Master_Portfolio_Nicholas_Yuwito.pdf"',
+          'Content-Length': String(pdfBytes.byteLength),
+        },
+      });
+    } catch (err) {
+      return c.json(
+        { error: `Gagal mengekspor Master Portfolio PDF: ${err instanceof Error ? err.message : String(err)}` },
+        500
+      );
+    }
+  });
+
+  /* ------------------------------------------------------------------------
+   * Master Documents
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/master', async (c) => {
+    return c.json(await repo.getMasterDocuments());
+  });
+
+  app.put('/api/master', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateMasterDocumentsSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid master data' }, 400);
+    }
+    const updated = await repo.updateMasterDocuments(parsed.data);
+    return c.json(updated);
+  });
+
+  /* ------------------------------------------------------------------------
+   * Settings, SMTP Test & AI Discovery
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/settings', async (c) => {
+    return c.json(await repo.getSettings());
+  });
+
+  app.put('/api/settings', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = PartialAppSettingsSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings' }, 400);
+    }
+    const updated = await repo.updateSettings(parsed.data);
+    return c.json(updated);
+  });
+
+  app.post('/api/settings/test-smtp', async (c) => {
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = TestSmtpRequestSchema.safeParse(body);
+    const current = (await repo.getSettings()).smtp;
+    const merged = {
+      ...current,
+      ...(parsed.success && parsed.data ? parsed.data : {}),
+    };
+    const result = await testSmtpConnection(merged);
+    return c.json(result, result.ok ? 200 : 400);
+  });
+
+  app.get('/api/ai/discovery', async (c) => {
+    const refresh = c.req.query('refresh') === '1';
+    try {
+      const result = await aiEngine.discoverAiClis(refresh);
+      return c.json(result);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : 'AI discovery failed' },
+        500
+      );
+    }
+  });
+
+  // Serve screenshot thumbnail preview if requested
+  app.get('/api/applications/:id/source-image', async (c) => {
+    const appId = c.req.param('id');
+    const application = await repo.getApplication(appId);
+    if (!application || !application.screenshot_path || !isValidLocalPath(application.screenshot_path)) {
+      return c.json({ error: 'Screenshot not found' }, 404);
+    }
+    const ext = path.extname(application.screenshot_path).toLowerCase();
+    const mimeMap: Record<string, string> = {
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.gif': 'image/gif',
+      '.bmp': 'image/bmp',
+    };
+    const data = fs.readFileSync(application.screenshot_path);
+    return new Response(data, {
+      headers: {
+        'Content-Type': mimeMap[ext] ?? 'application/octet-stream',
+        'Cache-Control': 'private, max-age=3600',
+      },
+    });
+  });
+
+  // Expose helpers for testing
+  (app as unknown as { __scheduler?: EmailScheduler; __auth?: AuthService }).__scheduler = scheduler;
+  (app as unknown as { __scheduler?: EmailScheduler; __auth?: AuthService }).__auth = auth;
+
+  return app;
+}
