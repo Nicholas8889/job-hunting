@@ -1,0 +1,183 @@
+// =============================================================================
+// IMPORTANT — SHARED FIREBASE PROJECT NOTICE (`kane-d003c`)
+// =============================================================================
+// This Firebase project (`kane-d003c`, Cloud Firestore Standard edition) is
+// SHARED with the Kane project.
+//
+// DO NOT blindly deploy this file directly to `kane-d003c` with
+// `firebase deploy --only firestore:rules` if Kane relies on existing client
+// Firestore rules — doing so will overwrite Kane's rules with the root
+// default-deny fallback below and break Kane's client access.
+//
+// Instead, MERGE the `jh_*` match blocks below into Kane's existing
+// `firestore.rules` file inside `match /databases/{database}/documents { ... }`
+// so that Job Hunting's collections are explicitly denied to all client SDKs
+// while Kane's rules remain intact.
+// =============================================================================
+//
+// =============================================================================
+// Assumed Data Model & Access Architecture
+// =============================================================================
+//
+// Access Architecture:
+// - ALL database reads and writes for the Job Hunting MVP happen exclusively
+//   server-side via the Firebase Admin SDK (`firebase-admin/firestore`) inside
+//   Vercel Serverless Functions and the local Node server (`FirestoreStore`).
+// - No web/mobile client SDK connects directly to Cloud Firestore.
+// - The Firebase Admin SDK authenticates with a Google Cloud service account
+//   and bypasses Firestore Security Rules by design; therefore, locking every
+//   `jh_*` collection to `allow read, write: if false;` prevents any client
+//   SDK (including authenticated Firebase Auth users from the shared `kane-d003c`
+//   project) from reading or tampering with sensitive backend data.
+// - All Job Hunting collections use the `jh_` prefix (`FIRESTORE_COLLECTION_PREFIX=jh_`).
+//
+// Collections (all server-only via Admin SDK; zero client access):
+//
+// 1. Collection: jh_users
+//    Document ID: user ID (`usr_*`)
+//    Fields: id (string), username (string), username_normalized (string),
+//            password_hash (string, scrypt hash — SECRET), created_at (string ISO)
+//
+// 2. Collection: jh_sessions
+//    Document ID: SHA-256 hash of session cookie token
+//    Fields: id (string), user_id (string), username (string),
+//            created_at (string ISO), expires_at (string ISO)
+//
+// 3. Collection: jh_login_rate_limits
+//    Document ID: rate-limit key (e.g., normalized username / IP key)
+//    Fields: failed_attempts (number), locked_until (string ISO | null),
+//            updated_at (string ISO)
+//
+// 4. Collection: jh_settings
+//    Document ID: `app_settings`
+//    Fields: value (map: writing_style, contact_preferences, smtp credentials — SECRET,
+//            ai_stages), updated_at (string ISO)
+//
+// 5. Collection: jh_master_documents
+//    Document ID: `master_cv` | `master_fact_bank` | `master_portfolio`
+//    Fields: value (map or string containing private CV/PII/portfolio),
+//            updated_at (string ISO)
+//
+// 6. Collection: jh_applications
+//    Document ID: application ID (`app_*`)
+//    Fields: private job application metadata, stage, substatus, outcome,
+//            extracted job details, company research, master_snapshot, timestamps
+//
+// 7. Collection: jh_document_versions
+//    Document ID: version ID (`ver_*`)
+//    Fields: tailored CV, motivation letter, and portfolio snapshots linked to application_id
+//
+// 8. Collection: jh_iterate_runs
+//    Document ID: run ID (`run_*`)
+//    Fields: id (string), application_id (string), cli (string), model (string),
+//            strengths (list<string>), created_at (string ISO)
+//
+// 9. Collection: jh_feedback_items
+//    Document ID: feedback ID (`fb_*`)
+//    Fields: AI review feedback items linked to application_id / iterate_run_id
+//
+// 10. Collection: jh_contacts
+//     Document ID: contact ID (`cnt_*`)
+//     Fields: hiring contact PII (name, email, role, profile links) linked to application_id
+//
+// 11. Collection: jh_follow_up_drafts
+//     Document ID: draft ID (`drf_*`)
+//     Fields: generated/edited follow-up email drafts linked to application_id
+//
+// 12. Collection: jh_scheduled_emails
+//     Document ID: scheduled email ID (`eml_*`)
+//     Fields: recipient email, subject, body, scheduled_for, delivery status, error info
+//
+// 13. Collection: jh_activity_logs
+//     Document ID: log ID (`log_*`)
+//     Fields: application audit trail events and timestamps
+// =============================================================================
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -------------------------------------------------------------------------
+    // Job Hunting MVP (`jh_*`) — Explicit Client Deny Blocks
+    // -------------------------------------------------------------------------
+    // All collections below are accessed strictly server-side via Firebase
+    // Admin SDK. Matching `{docId=**}` denies both direct documents and any
+    // nested subcollections against all client SDK read/write operations.
+
+    // Password hashes and user accounts — NEVER readable/writable by clients
+    match /jh_users/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Server-side session token hashes — NEVER readable/writable by clients
+    match /jh_sessions/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Login brute-force lockout counters — NEVER readable/writable by clients
+    match /jh_login_rate_limits/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // App settings including SMTP credentials — NEVER readable/writable by clients
+    match /jh_settings/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Private master CV, fact bank, and portfolio templates
+    match /jh_master_documents/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Private job applications and research snapshots
+    match /jh_applications/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Tailored document version history
+    match /jh_document_versions/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // AI iteration runs
+    match /jh_iterate_runs/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // AI feedback items
+    match /jh_feedback_items/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Hiring contacts (PII)
+    match /jh_contacts/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Follow-up email drafts
+    match /jh_follow_up_drafts/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Scheduled outgoing emails
+    match /jh_scheduled_emails/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Application activity logs
+    match /jh_activity_logs/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Default-Deny Fallback
+    // -------------------------------------------------------------------------
+    // Deny all client-side reads and writes to any unmatched path by default.
+    // Reminder: When merging into Kane's `firestore.rules` on `kane-d003c`,
+    // keep Kane's existing match blocks and only add the `jh_*` blocks above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

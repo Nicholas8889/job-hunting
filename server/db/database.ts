@@ -32,12 +32,14 @@ export function openStore(options?: {
   rootDir?: string;
   projectId?: string;
   appName?: string;
+  collectionPrefix?: string;
 }): DocumentStore {
   const driver = resolveStorageDriver(options?.driver);
   if (driver === 'firestore') {
     return new FirestoreStore({
       projectId: options?.projectId,
       appName: options?.appName,
+      collectionPrefix: options?.collectionPrefix,
     });
   }
   const defaultLocalDir = process.env.VERCEL

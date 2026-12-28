@@ -3,6 +3,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openStore } from '../server/db/database.js';
+import {
+  parseServiceAccountJson,
+  resolveFirestoreCollectionName,
+  sanitizeCollectionPrefix,
+} from '../server/db/firestore-store.js';
 import { seedDefaultsIfNeeded } from '../server/db/seed-master.js';
 import { JobHuntingRepo } from '../server/db/repo.js';
 import type { TailoredCv } from '../shared/types.js';
@@ -250,5 +255,40 @@ describe('Firestore-compatible NoSQL storage, persistence & master isolation', (
     expect(recovered[0].error_message).toContain('Retry');
 
     await store.close();
+  });
+
+  it('isolates Cloud Firestore collection names with FIRESTORE_COLLECTION_PREFIX and validates inputs', () => {
+    expect(sanitizeCollectionPrefix(undefined)).toBe('');
+    expect(sanitizeCollectionPrefix('  jh_  ')).toBe('jh_');
+    expect(resolveFirestoreCollectionName('applications', 'jh_')).toBe('jh_applications');
+    expect(resolveFirestoreCollectionName('login_rate_limits', 'jh_')).toBe('jh_login_rate_limits');
+    expect(resolveFirestoreCollectionName('users', '')).toBe('users');
+
+    // Reject slashes, backslashes, path traversal, and invalid chars
+    expect(() => sanitizeCollectionPrefix('jh/bad')).toThrow();
+    expect(() => sanitizeCollectionPrefix('jh\\bad')).toThrow();
+    expect(() => sanitizeCollectionPrefix('..jh')).toThrow();
+    expect(() => sanitizeCollectionPrefix('jh.bad')).toThrow();
+    expect(() => resolveFirestoreCollectionName('apps/sub', 'jh_')).toThrow();
+    expect(() => resolveFirestoreCollectionName('', 'jh_')).toThrow();
+
+    // Service account JSON parser handles trimmed raw JSON and newline-wrapped base64
+    const sampleSa = { project_id: 'kane-d003c', client_email: 'sa@kane-d003c.iam.gserviceaccount.com' };
+    expect(parseServiceAccountJson(`\n  ${JSON.stringify(sampleSa)}  \n`)).toEqual(sampleSa);
+    const b64 = Buffer.from(JSON.stringify(sampleSa), 'utf-8').toString('base64');
+    const wrappedB64 = `${b64.slice(0, 20)}\n  ${b64.slice(20)}\r\n`;
+    expect(parseServiceAccountJson(wrappedB64)).toEqual(sampleSa);
+
+    // Firebase project config files match kane-d003c
+    const appRoot = path.resolve(process.cwd());
+    const rc = JSON.parse(fs.readFileSync(path.join(appRoot, '.firebaserc'), 'utf-8')) as {
+      projects: { default: string };
+    };
+    expect(rc.projects.default).toBe('kane-d003c');
+    const fbJson = JSON.parse(fs.readFileSync(path.join(appRoot, 'firebase.json'), 'utf-8')) as {
+      firestore: { rules: string; indexes: string };
+    };
+    expect(fbJson.firestore.rules).toBe('firestore.rules');
+    expect(fbJson.firestore.indexes).toBe('firestore.indexes.json');
   });
 });
