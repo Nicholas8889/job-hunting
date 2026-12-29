@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Download, LogOut, RefreshCw, Save, Send, X, Zap } from 'lucide-react';
+import { Download, LogOut, RefreshCw, Save, X, Zap } from 'lucide-react';
 import type {
   AiApiKeys,
   AiCli,
@@ -62,7 +62,7 @@ interface SettingsViewProps {
   initialSettings: AppSettings | null;
   initialDiscovery: AiDiscoveryResult | null;
   username?: string | null;
-  onLogout: () => Promise<void>;
+  onLogout?: () => Promise<void>;
   onClose: () => void;
   onSettingsSaved: (next: AppSettings) => void;
   onDiscoveryRefreshed: (next: AiDiscoveryResult) => void;
@@ -92,8 +92,6 @@ export function SettingsView({
   const [settingsDraft, setSettingsDraft] = useState<AppSettings | null>(initialSettings);
   const [discovery, setDiscovery] = useState<AiDiscoveryResult | null>(initialDiscovery);
   const [refreshingDiscovery, setRefreshingDiscovery] = useState(false);
-  const [testingSmtp, setTestingSmtp] = useState(false);
-  const [smtpTestResult, setSmtpTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -162,7 +160,6 @@ export function SettingsView({
       const updated = await api.updateSettings({
         writing_style: settingsDraft.writing_style,
         contact_preferences: settingsDraft.contact_preferences,
-        smtp: settingsDraft.smtp,
         ai_stages: settingsDraft.ai_stages,
         ai_api_keys: settingsDraft.ai_api_keys,
       });
@@ -181,23 +178,6 @@ export function SettingsView({
       onNotify(err instanceof Error ? err.message : 'Gagal menyimpan pengaturan.', 'error');
     } finally {
       setSaving(false);
-    }
-  };
-
-  const handleTestSmtp = async () => {
-    if (!settingsDraft) return;
-    setTestingSmtp(true);
-    setSmtpTestResult(null);
-    try {
-      const res = await api.testSmtp(settingsDraft.smtp);
-      setSmtpTestResult(res);
-      onNotify(res.message, res.ok ? 'success' : 'error');
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Koneksi SMTP gagal.';
-      setSmtpTestResult({ ok: false, message: msg });
-      onNotify(msg, 'error');
-    } finally {
-      setTestingSmtp(false);
     }
   };
 
@@ -263,7 +243,7 @@ export function SettingsView({
               Settings
             </h2>
             <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--ink-muted)' }}>
-              Master dokumen, pilihan CLI/Model per tahap, dan preferensi pengiriman email lokal.
+              Master dokumen, pilihan CLI/Model per tahap, dan preferensi kontak.
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -272,9 +252,11 @@ export function SettingsView({
                 {username}
               </span>
             )}
-            <button type="button" className="btn-secondary btn-sm" onClick={onLogout}>
-              <LogOut size={13} /> Keluar
-            </button>
+            {onLogout && (
+              <button type="button" className="btn-secondary btn-sm" onClick={onLogout}>
+                <LogOut size={13} /> Keluar
+              </button>
+            )}
             <button type="button" className="btn-ghost btn-sm" onClick={onClose} aria-label="Tutup settings">
               <X size={18} />
             </button>
@@ -635,110 +617,6 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="section-box">
-                <div className="section-box-header">
-                  <span className="section-box-title">Akun Email Pengiriman (Gmail SMTP + App Password)</span>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    disabled={testingSmtp}
-                    onClick={handleTestSmtp}
-                  >
-                    <Send size={12} /> {testingSmtp ? 'Menguji…' : 'Test koneksi'}
-                  </button>
-                </div>
-                <div className="section-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
-                    Disimpan lokal di komputer Anda hanya untuk email yang Anda jadwalkan sendiri.
-                    AI tidak pernah diberi akses ke kredensial maupun fungsi kirim email.
-                  </p>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <div>
-                      <label className="field-label">Alamat Gmail</label>
-                      <input
-                        type="email"
-                        className="field-input"
-                        placeholder="nama@gmail.com"
-                        value={settingsDraft.smtp.user}
-                        onChange={(e) =>
-                          setSettingsDraft({
-                            ...settingsDraft,
-                            smtp: { ...settingsDraft.smtp, user: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Nama Pengirim</label>
-                      <input
-                        className="field-input"
-                        value={settingsDraft.smtp.from_name}
-                        onChange={(e) =>
-                          setSettingsDraft({
-                            ...settingsDraft,
-                            smtp: { ...settingsDraft.smtp, from_name: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Gmail App Password</label>
-                      <input
-                        type="password"
-                        className="field-input font-mono-meta"
-                        placeholder="xxxx xxxx xxxx xxxx"
-                        value={settingsDraft.smtp.app_password}
-                        onChange={(e) =>
-                          setSettingsDraft({
-                            ...settingsDraft,
-                            smtp: { ...settingsDraft.smtp, app_password: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: 8 }}>
-                      <div>
-                        <label className="field-label">SMTP Host</label>
-                        <input
-                          className="field-input font-mono-meta"
-                          value={settingsDraft.smtp.host}
-                          onChange={(e) =>
-                            setSettingsDraft({
-                              ...settingsDraft,
-                              smtp: { ...settingsDraft.smtp, host: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label className="field-label">Port</label>
-                        <input
-                          type="number"
-                          className="field-input font-mono-meta"
-                          value={settingsDraft.smtp.port}
-                          onChange={(e) =>
-                            setSettingsDraft({
-                              ...settingsDraft,
-                              smtp: {
-                                ...settingsDraft.smtp,
-                                port: Number(e.target.value) || 465,
-                              },
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                  </div>
-                  {smtpTestResult && (
-                    <div
-                      className={`banner ${smtpTestResult.ok ? 'banner-success' : 'banner-error'}`}
-                      style={{ fontSize: 12.5 }}
-                    >
-                      {smtpTestResult.message}
-                    </div>
-                  )}
-                </div>
-              </div>
             </div>
           )}
         </div>

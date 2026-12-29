@@ -142,13 +142,7 @@ export function ApplicationDetailDrawer({
           [
             { key: 'overview', label: 'Overview' },
             { key: 'documents', label: 'Documents' },
-            {
-              key: 'followup',
-              label:
-                detail && detail.scheduled_emails.some((e) => e.status === 'missed')
-                  ? 'Follow-up (!)'
-                  : 'Follow-up',
-            },
+            { key: 'followup', label: 'Follow-up' },
             { key: 'activity', label: 'Activity' },
           ] as { key: DetailTab; label: string }[]
         ).map((tab) => (
@@ -190,6 +184,7 @@ export function ApplicationDetailDrawer({
           />
         ) : activeTab === 'followup' ? (
           <FollowUpTab
+            key={detail.application.id}
             detail={detail}
             onRefreshDetail={onRefreshDetail}
             onNotify={onNotify}

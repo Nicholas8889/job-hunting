@@ -28,11 +28,12 @@ function WorkspaceApp({
   onLogout,
 }: {
   username: string | null;
-  onLogout: () => Promise<void>;
+  onLogout?: () => Promise<void>;
 }) {
   const { pushToast } = useToast();
 
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
+  const [filterVersion, setFilterVersion] = useState(0);
   const [loadingList, setLoadingList] = useState(true);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -50,23 +51,27 @@ function WorkspaceApp({
   const selectedIdRef = useRef<string | null>(null);
   selectedIdRef.current = selectedId;
 
+  const listRequest = useRef(0);
   const loadApplications = useCallback(async () => {
+    const request = ++listRequest.current;
     try {
       const list = await api.listApplications();
-      setApplications(list);
+      if (request === listRequest.current) setApplications(list);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Gagal memuat daftar lamaran.', 'error');
     } finally {
-      setLoadingList(false);
+      if (request === listRequest.current) setLoadingList(false);
     }
   }, [pushToast]);
 
+  const detailRequest = useRef(0);
   const loadDetail = useCallback(
     async (id: string, silent = false) => {
+      const request = ++detailRequest.current;
       if (!silent) setLoadingDetail(true);
       try {
         const data = await api.getApplicationDetail(id);
-        if (selectedIdRef.current === id) {
+        if (selectedIdRef.current === id && request === detailRequest.current) {
           setDetail(data);
         }
       } catch (err) {
@@ -74,7 +79,7 @@ function WorkspaceApp({
           pushToast(err instanceof Error ? err.message : 'Gagal memuat detail lamaran.', 'error');
         }
       } finally {
-        if (!silent) setLoadingDetail(false);
+        if (request === detailRequest.current) setLoadingDetail(false);
       }
     },
     [pushToast]
@@ -86,10 +91,20 @@ function WorkspaceApp({
     api.discoverAi(false).then(setDiscovery).catch(() => {});
   }, [loadApplications]);
 
-  // Real-time SSE updates (only connected when WorkspaceApp is mounted, i.e. authenticated)
+  // Real-time updates while the workspace is open.
+  const hasConnected = useRef(false);
   const handleSseEvent = useCallback(
     (event: SseEventMessage) => {
-      if (event.type === 'connected') return;
+      if (event.type === 'connected') {
+        if (!hasConnected.current) {
+          hasConnected.current = true;
+          return;
+        }
+        // Updates may have been missed while the local server was offline.
+        loadApplications();
+        if (selectedIdRef.current) loadDetail(selectedIdRef.current, true);
+        return;
+      }
 
       if (
         event.type === 'application:created' ||
@@ -122,6 +137,11 @@ function WorkspaceApp({
   }, [syncMode, hasRunningApp, loadApplications, loadDetail]);
 
   const handleSelectRow = (app: ApplicationRecord) => {
+    if (selectedId !== app.id) {
+      setDetail(null);
+      setDetailTab('overview');
+    }
+    selectedIdRef.current = app.id;
     setSelectedId(app.id);
     loadDetail(app.id);
   };
@@ -133,6 +153,8 @@ function WorkspaceApp({
     ai_override?: AiStageConfig;
   }) => {
     const created = await api.createApplication(payload);
+    void loadApplications();
+    setFilterVersion(version => version + 1);
     setApplications((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
     pushToast('Lamaran ditambahkan. Pemrosesan berjalan di latar belakang.', 'success');
   };
@@ -160,14 +182,15 @@ function WorkspaceApp({
   };
 
   const handleUpdateStatus = async (
-    stage: 'interview' | 'outcome',
+    id: string,
+    stage: 'interview' | 'outcome' | 'ongoing',
     outcome?: ApplicationOutcome | null
   ) => {
-    if (!selectedId) return;
     try {
-      await api.updateStatus(selectedId, stage, outcome);
+      const updated = await api.updateStatus(id, stage, outcome);
+      setApplications(prev => prev.map(row => row.id === id ? updated : row));
       pushToast('Status lamaran diperbarui.', 'success');
-      await Promise.all([loadApplications(), loadDetail(selectedId, true)]);
+      await Promise.all([loadApplications(), selectedIdRef.current === id && loadDetail(id, true)]);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Gagal memperbarui status.', 'error');
     }
@@ -178,6 +201,7 @@ function WorkspaceApp({
     const idToDelete = selectedId;
     try {
       await api.deleteApplication(idToDelete);
+      ++listRequest.current;
       setApplications((prev) => prev.filter((a) => a.id !== idToDelete));
       setSelectedId(null);
       setDetail(null);
@@ -205,10 +229,10 @@ function WorkspaceApp({
           </button>
           <button
             type="button"
-            className="btn-secondary"
+            className="btn-secondary" aria-label="Settings"
             onClick={() => setShowSettings(true)}
           >
-            <Settings size={14} /> Settings
+            <Settings size={16} /><span>Settings</span>
           </button>
         </div>
       </header>
@@ -217,9 +241,11 @@ function WorkspaceApp({
       <main className="workspace-body">
         <section className="table-pane">
           <ApplicationsTable
+            key={filterVersion}
             applications={applications}
             selectedId={selectedId}
             onSelect={handleSelectRow}
+            onOutcomeChange={(id, outcome) => handleUpdateStatus(id, outcome ? 'outcome' : 'ongoing', outcome)}
             onOpenAdd={() => setShowAddModal(true)}
             loading={loadingList}
           />
@@ -242,7 +268,7 @@ function WorkspaceApp({
             }}
             onRetry={handleRetry}
             onUploadScreenshot={handleUploadRecoveryScreenshot}
-            onUpdateStatus={handleUpdateStatus}
+            onUpdateStatus={(stage, outcome) => handleUpdateStatus(selectedId, stage, outcome)}
             onDelete={handleDeleteApplication}
             onNotify={pushToast}
           />
@@ -251,6 +277,11 @@ function WorkspaceApp({
 
       {showAddModal && (
         <AddApplicationModal
+          applications={applications}
+          onOpenExisting={app => {
+            setShowAddModal(false);
+            handleSelectRow(app);
+          }}
           settings={settings}
           discovery={discovery}
           onClose={() => setShowAddModal(false)}
@@ -275,7 +306,7 @@ function WorkspaceApp({
 }
 
 function AuthControlledApp() {
-  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | null>(null);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse | { localWorkspace: true } | null>(null);
   const [loading, setLoading] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
 
@@ -331,7 +362,7 @@ function AuthControlledApp() {
           fontSize: 13,
         }}
       >
-        Memeriksa sesi…
+        Memuat lamaran…
       </div>
     );
   }
@@ -370,6 +401,8 @@ function AuthControlledApp() {
       </div>
     );
   }
+
+  if ('localWorkspace' in authStatus) return <WorkspaceApp username={null} />;
 
   if (!authStatus.authenticated) {
     return (

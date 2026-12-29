@@ -13,7 +13,6 @@ import type {
   FollowUpDraftRecord,
   FullPortfolioData,
   MasterDocuments,
-  ScheduledEmailRecord,
   TailoredCv,
 } from '@shared/types';
 
@@ -69,8 +68,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   // Auth
-  async authStatus(): Promise<AuthStatusResponse> {
-    return request<AuthStatusResponse>('/api/auth/status');
+  async authStatus() {
+    return request<AuthStatusResponse | { localWorkspace: true }>('/api/auth/status');
   },
 
   async authSetup(payload: { username: string; password: string }): Promise<AuthResponse> {
@@ -161,7 +160,7 @@ export const api = {
 
   async updateStatus(
     id: string,
-    stage: 'interview' | 'outcome',
+    stage: 'interview' | 'outcome' | 'ongoing',
     outcome?: ApplicationOutcome | null
   ): Promise<ApplicationRecord> {
     const res = await request<{ application: ApplicationRecord }>(
@@ -277,6 +276,7 @@ export const api = {
     id: string,
     payload: {
       contact_id?: string | null;
+      to_email?: string | null;
       email_subject: string;
       email_body: string;
       linkedin_message: string;
@@ -290,50 +290,6 @@ export const api = {
       }
     );
     return res.draft;
-  },
-
-  async scheduleEmail(
-    id: string,
-    payload: {
-      contact_id?: string | null;
-      to_email: string;
-      subject: string;
-      body: string;
-      scheduled_at: string;
-    }
-  ): Promise<ScheduledEmailRecord> {
-    const res = await request<{ email: ScheduledEmailRecord }>(
-      `/api/applications/${encodeURIComponent(id)}/emails/schedule`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
-    return res.email;
-  },
-
-  async cancelEmail(emailId: string): Promise<ScheduledEmailRecord> {
-    const res = await request<{ email: ScheduledEmailRecord }>(
-      `/api/emails/${encodeURIComponent(emailId)}/cancel`,
-      {
-        method: 'POST',
-      }
-    );
-    return res.email;
-  },
-
-  async rescheduleEmail(
-    emailId: string,
-    payload: { scheduled_at: string; to_email?: string; subject?: string; body?: string }
-  ): Promise<ScheduledEmailRecord> {
-    const res = await request<{ email: ScheduledEmailRecord }>(
-      `/api/emails/${encodeURIComponent(emailId)}/reschedule`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    );
-    return res.email;
   },
 
   // PDF URLs
@@ -379,20 +335,12 @@ export const api = {
   async updateSettings(payload: {
     writing_style?: string;
     contact_preferences?: string;
-    smtp?: Partial<AppSettings['smtp']>;
     ai_stages?: Partial<AppSettings['ai_stages']>;
     ai_api_keys?: Partial<AppSettings['ai_api_keys']>;
   }): Promise<AppSettings> {
     return request<AppSettings>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(payload),
-    });
-  },
-
-  async testSmtp(override?: Partial<AppSettings['smtp']>): Promise<{ ok: boolean; message: string }> {
-    return request<{ ok: boolean; message: string }>('/api/settings/test-smtp', {
-      method: 'POST',
-      body: JSON.stringify(override ?? {}),
     });
   },
 

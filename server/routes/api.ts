@@ -25,13 +25,10 @@ import {
   DocTypeSchema,
   MarkAppliedSchema,
   PartialAppSettingsSchema,
-  RescheduleEmailRequestSchema,
   RetryStageRequestSchema,
   RunIterateRequestSchema,
   SaveDocumentSchema,
   SaveFollowUpDraftSchema,
-  ScheduleEmailRequestSchema,
-  TestSmtpRequestSchema,
   UpdateApplicationStatusSchema,
   UpdateMasterDocumentsSchema,
 } from '../../shared/schemas.js';
@@ -44,8 +41,6 @@ import {
   type AuthService,
 } from '../auth/auth.js';
 import type { JobHuntingRepo } from '../db/repo.js';
-import type { EmailScheduler } from '../mail/scheduler.js';
-import { testSmtpConnection } from '../mail/scheduler.js';
 import { sseHub } from '../sse.js';
 import {
   getMasterPdfOutputPath,
@@ -56,8 +51,8 @@ import {
 } from '../storage/files.js';
 
 export interface ApiDependencies {
+  localWorkspace?: boolean;
   repo: JobHuntingRepo;
-  scheduler: EmailScheduler;
   auth: AuthService;
   aiEngine: AiEngineModule;
   pdfEngine: PdfEngineModule;
@@ -110,7 +105,7 @@ function isHttpsRequest(protoHeader: string | undefined, url: string): boolean {
 }
 
 export function createApiApp(deps: ApiDependencies): Hono {
-  const { repo, scheduler, auth, aiEngine, pdfEngine } = deps;
+  const { repo, auth, aiEngine, pdfEngine } = deps;
   const app = new Hono();
 
   // Track per-application background job queues to avoid race conditions
@@ -246,7 +241,25 @@ export function createApiApp(deps: ApiDependencies): Hono {
     };
   }
 
-  app.use('/api/*', cors({ credentials: true, origin: (origin) => origin || '*' }));
+  if (deps.localWorkspace) {
+    // A local workspace has no session cookie. Only serve its own browser origin.
+    app.use('*', async (c, next) => {
+      const host = c.req.header('host') ?? '';
+      const origin = c.req.header('origin');
+      const site = c.req.header('sec-fetch-site');
+      if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(host) ||
+          (origin && origin !== 'http://' + host) ||
+          (site && site !== 'same-origin' && site !== 'none')) {
+        return c.text('Local workspace only', 403);
+      }
+      c.header('X-Frame-Options', 'DENY');
+      if (c.req.path === '/api/auth/status') return c.json({ localWorkspace: true });
+      if (c.req.path.startsWith('/api/auth/')) return c.notFound();
+      return next();
+    });
+  } else {
+    app.use('/api/*', cors({ credentials: true, origin: (origin) => origin || '*' }));
+  }
 
   /* ------------------------------------------------------------------------
    * Public Health & Auth Endpoints
@@ -333,7 +346,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.use('/api/*', async (c, next) => {
     const p = c.req.path;
-    if (p === '/api/health' || p.startsWith('/api/auth/')) {
+    if (deps.localWorkspace || p === '/api/health' || p.startsWith('/api/auth/')) {
       return next();
     }
     const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
@@ -840,7 +853,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   /* ------------------------------------------------------------------------
-   * Contacts, Follow-up Drafts & Scheduled Emails
+   * Contacts, Follow-up Drafts
    * ------------------------------------------------------------------------ */
 
   app.post('/api/applications/:id/contacts/refresh', async (c) => {
@@ -894,6 +907,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
     const draft = await repo.saveFollowUpDraft({
       application_id: appId,
       contact_id: parsed.data.contact_id ?? null,
+      to_email: parsed.data.to_email,
       drafts: {
         email_subject: parsed.data.email_subject,
         email_body: parsed.data.email_body,
@@ -904,67 +918,10 @@ export function createApiApp(deps: ApiDependencies): Hono {
     return c.json({ draft });
   });
 
-  app.post('/api/applications/:id/emails/schedule', async (c) => {
-    const appId = c.req.param('id');
-    const existing = await repo.getApplication(appId);
-    if (!existing) return c.json({ error: 'Application not found' }, 404);
-
-    const body = await c.req.json().catch(() => null);
-    const parsed = ScheduleEmailRequestSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid schedule request' }, 400);
-    }
-
-    const scheduledMs = new Date(parsed.data.scheduled_at).getTime();
-    if (Number.isNaN(scheduledMs)) {
-      return c.json({ error: 'Tanggal dan jam jadwal tidak valid.' }, 400);
-    }
-
-    const email = await repo.createScheduledEmail({
-      application_id: appId,
-      contact_id: parsed.data.contact_id ?? null,
-      to_email: parsed.data.to_email,
-      subject: parsed.data.subject,
-      body: parsed.data.body,
-      scheduled_at: parsed.data.scheduled_at,
-    });
-
-    sseHub.emit('email:updated', email, appId);
-    const logs = await repo.listActivityLogs(appId);
-    if (logs[0]) sseHub.emit('activity:added', logs[0], appId);
-    return c.json({ email }, 201);
-  });
-
-  app.post('/api/emails/:emailId/cancel', async (c) => {
-    const emailId = c.req.param('emailId');
-    try {
-      const email = await repo.cancelScheduledEmail(emailId);
-      sseHub.emit('email:updated', email, email.application_id);
-      const logs = await repo.listActivityLogs(email.application_id);
-      if (logs[0]) sseHub.emit('activity:added', logs[0], email.application_id);
-      return c.json({ email });
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'Cancel failed' }, 400);
-    }
-  });
-
-  app.post('/api/emails/:emailId/reschedule', async (c) => {
-    const emailId = c.req.param('emailId');
-    const body = await c.req.json().catch(() => null);
-    const parsed = RescheduleEmailRequestSchema.safeParse(body);
-    if (!parsed.success) {
-      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid reschedule request' }, 400);
-    }
-    try {
-      const email = await repo.rescheduleEmail(emailId, parsed.data);
-      sseHub.emit('email:updated', email, email.application_id);
-      const logs = await repo.listActivityLogs(email.application_id);
-      if (logs[0]) sseHub.emit('activity:added', logs[0], email.application_id);
-      return c.json({ email });
-    } catch (err) {
-      return c.json({ error: err instanceof Error ? err.message : 'Reschedule failed' }, 400);
-    }
-  });
+  // Stale clients must not report success for a job that will never run.
+  for (const path of ['/api/applications/:id/emails/schedule', '/api/emails/:emailId/reschedule', '/api/settings/test-smtp']) {
+    app.post(path, (c) => c.json({ error: 'Penjadwalan dinonaktifkan. Buka draft di Gmail.' }, 410));
+  }
 
   /* ------------------------------------------------------------------------
    * PDF Export & Download Endpoints (No in-app iframe preview)
@@ -1108,11 +1065,12 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   /* ------------------------------------------------------------------------
-   * Settings, SMTP Test & AI Discovery
+   * Settings & AI Discovery
    * ------------------------------------------------------------------------ */
 
   app.get('/api/settings', async (c) => {
-    return c.json(await repo.getSettings());
+    const { smtp, ...settings } = await repo.getSettings();
+    return c.json(settings);
   });
 
   app.put('/api/settings', async (c) => {
@@ -1121,20 +1079,9 @@ export function createApiApp(deps: ApiDependencies): Hono {
     if (!parsed.success) {
       return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings' }, 400);
     }
-    const updated = await repo.updateSettings(parsed.data);
+    const { smtp, ...patch } = parsed.data;
+    const { smtp: _legacy, ...updated } = await repo.updateSettings(patch);
     return c.json(updated);
-  });
-
-  app.post('/api/settings/test-smtp', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const parsed = TestSmtpRequestSchema.safeParse(body);
-    const current = (await repo.getSettings()).smtp;
-    const merged = {
-      ...current,
-      ...(parsed.success && parsed.data ? parsed.data : {}),
-    };
-    const result = await testSmtpConnection(merged);
-    return c.json(result, result.ok ? 200 : 400);
   });
 
   app.get('/api/ai/discovery', async (c) => {
@@ -1181,8 +1128,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   // Expose helpers for testing
-  (app as unknown as { __scheduler?: EmailScheduler; __auth?: AuthService }).__scheduler = scheduler;
-  (app as unknown as { __scheduler?: EmailScheduler; __auth?: AuthService }).__auth = auth;
+  (app as unknown as { __auth?: AuthService }).__auth = auth;
 
   return app;
 }

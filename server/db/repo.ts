@@ -51,7 +51,12 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+type ResumeState = Pick<ApplicationRecord,
+  'stage' | 'substatus' | 'activity_text' | 'waiting_action' | 'error_stage' | 'error_message' | 'error_code'
+>;
+
 interface StoredApplicationDoc extends ApplicationRecord {
+  before_outcome?: ResumeState | null;
   master_snapshot?: MasterSnapshot | null;
 }
 
@@ -70,7 +75,7 @@ interface StoredValueDoc<T> {
 }
 
 function stripMasterSnapshot(doc: StoredApplicationDoc): ApplicationRecord {
-  const { master_snapshot: _unused, ...app } = doc;
+  const { master_snapshot: _unused, before_outcome: _previous, ...app } = doc;
   return app;
 }
 
@@ -324,6 +329,7 @@ export class JobHuntingRepo {
       screenshot_path?: string | null;
       stage?: ApplicationStage;
       outcome?: ApplicationOutcome | null;
+      before_outcome?: ResumeState | null;
       interview_skipped?: boolean;
       substatus?: ApplicationSubstatus;
       activity_text?: string | null;
@@ -347,6 +353,7 @@ export class JobHuntingRepo {
     if (patch.screenshot_path !== undefined) cleanPatch.screenshot_path = patch.screenshot_path;
     if (patch.stage !== undefined) cleanPatch.stage = patch.stage;
     if (patch.outcome !== undefined) cleanPatch.outcome = patch.outcome;
+    if (patch.before_outcome !== undefined) cleanPatch.before_outcome = patch.before_outcome;
     if (patch.interview_skipped !== undefined) cleanPatch.interview_skipped = patch.interview_skipped;
     if (patch.substatus !== undefined) cleanPatch.substatus = patch.substatus;
     if (patch.activity_text !== undefined) cleanPatch.activity_text = patch.activity_text;
@@ -436,24 +443,36 @@ export class JobHuntingRepo {
 
   async updateManualStatus(
     id: string,
-    stage: 'interview' | 'outcome',
+    stage: 'interview' | 'outcome' | 'ongoing',
     outcome?: ApplicationOutcome | null
   ): Promise<ApplicationRecord> {
-    const existing = await this.getApplication(id);
-    if (!existing) {
-      throw new Error('Application not found');
-    }
+    const existing = await this.store.getDoc<StoredApplicationDoc>(COLLECTIONS.applications, id);
+    if (!existing) throw new Error('Application not found');
+    if (existing.substatus === 'running') throw new Error('Tunggu proses AI selesai.');
 
-    if (stage === 'interview') {
+    const idle = {
+      substatus: 'idle' as const, activity_text: null, waiting_action: null,
+      error_stage: null, error_message: null, error_code: null,
+    };
+    if (stage !== 'outcome') {
+      if (stage === 'ongoing' && !existing.outcome) return stripMasterSnapshot(existing);
+      let resume: ResumeState = { ...idle, stage: 'interview' };
+      if (stage === 'ongoing') {
+        if (existing.before_outcome) {
+          resume = existing.before_outcome;
+        } else {
+          // Old records predate the snapshot. Only infer interviews from explicit history.
+          const logs = await this.listActivityLogs(id);
+          if (!logs.some(log => log.message === 'Status diubah ke Interview')) {
+            resume.stage = existing.applied_at ? 'applied' : existing.job_data ? 'review' : 'prepare';
+          }
+        }
+        if (existing.applied_at && resume.stage !== 'interview') resume = { ...idle, stage: 'applied' };
+      }
       const app = await this.updateApplication(id, {
-        stage: 'interview',
-        outcome: null,
-        interview_skipped: false,
-        substatus: 'idle',
-        activity_text: null,
-        waiting_action: null,
+        ...resume, outcome: null, before_outcome: null, interview_skipped: false,
       });
-      await this.addActivityLog(id, 'Status diubah ke Interview');
+      await this.addActivityLog(id, stage === 'interview' ? 'Status diubah ke Interview' : 'Lamaran dibuka kembali');
       return app;
     }
 
@@ -461,18 +480,17 @@ export class JobHuntingRepo {
       throw new Error('Outcome (accepted or rejected) is required when stage is outcome');
     }
 
-    const skippedInterview =
-      outcome === 'rejected' && existing.stage !== 'interview' && existing.stage !== 'outcome'
-        ? true
-        : existing.interview_skipped;
-
+    const { substatus, activity_text, waiting_action, error_stage, error_message, error_code } = existing;
+    const previous = existing.stage === 'outcome' ? existing.before_outcome ?? null : {
+      stage: existing.stage, substatus, activity_text, waiting_action, error_stage, error_message, error_code,
+    };
     const app = await this.updateApplication(id, {
+      ...idle,
       stage: 'outcome',
       outcome,
-      interview_skipped: skippedInterview,
-      substatus: 'idle',
-      activity_text: null,
-      waiting_action: null,
+      before_outcome: previous,
+      interview_skipped: outcome === 'rejected' &&
+        (previous ? previous.stage !== 'interview' : existing.interview_skipped),
     });
     await this.addActivityLog(
       id,
@@ -807,6 +825,7 @@ export class JobHuntingRepo {
   async saveFollowUpDraft(params: {
     application_id: string;
     contact_id: string | null;
+    to_email?: string | null;
     drafts: FollowUpDrafts;
   }): Promise<FollowUpDraftRecord> {
     const now = new Date().toISOString();
@@ -815,6 +834,11 @@ export class JobHuntingRepo {
       id: existing?.id ?? genId('drf'),
       application_id: params.application_id,
       contact_id: params.contact_id,
+      ...(params.to_email !== undefined
+        ? { to_email: params.to_email }
+        : existing?.contact_id === params.contact_id && existing.to_email !== undefined
+          ? { to_email: existing.to_email }
+          : {}),
       email_subject: params.drafts.email_subject,
       email_body: params.drafts.email_body,
       linkedin_message: params.drafts.linkedin_message,

@@ -1,7 +1,7 @@
 import { Check } from 'lucide-react';
 import type { ApplicationRecord, ApplicationStage } from '@shared/types';
 
-const STAGES: { key: ApplicationStage; label: string }[] = [
+export const STAGES: { key: ApplicationStage; label: string }[] = [
   { key: 'prepare', label: 'Siapkan' },
   { key: 'review', label: 'Review' },
   { key: 'ready', label: 'Siap' },
@@ -95,7 +95,7 @@ export function ProgressTrack({ application, compact = false }: ProgressTrackPro
           return (
             <div
               key={step.key}
-              style={{ display: 'inline-flex', alignItems: 'center' }}
+              className="progress-node"
               role="listitem"
               aria-current={isActive ? 'step' : undefined}
             >

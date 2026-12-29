@@ -320,9 +320,9 @@ export const CreateApplicationRequestSchema = z.object({
 });
 
 export const UpdateApplicationStatusSchema = z.object({
-  stage: z.enum(['interview', 'outcome']),
+  stage: z.enum(['interview', 'outcome', 'ongoing']),
   outcome: ApplicationOutcomeSchema.nullable().optional(),
-});
+}).refine(data => (data.stage === 'outcome') === Boolean(data.outcome), 'Status dan hasil tidak sesuai.');
 
 export const MarkAppliedSchema = z.object({
   applied_at: z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Format must be YYYY-MM-DD').optional(),
@@ -346,6 +346,7 @@ export const RetryStageRequestSchema = z.object({
 });
 
 export const SaveFollowUpDraftSchema = z.object({
+  to_email: z.string().trim().email().nullable().optional(),
   contact_id: z.string().nullable().optional(),
   email_subject: z.string(),
   email_body: z.string(),

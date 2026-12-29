@@ -147,6 +147,7 @@ export interface FollowUpDraftRecord {
   id: string;
   application_id: string;
   contact_id: string | null;
+  to_email?: string | null;
   email_subject: string;
   email_body: string;
   linkedin_message: string;

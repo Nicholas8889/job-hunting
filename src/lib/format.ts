@@ -56,17 +56,6 @@ export function todayInputValue(): string {
   return `${y}-${m}-${day}`;
 }
 
-export function toLocalDateTimeInput(iso?: string | null): string {
-  const d = iso ? new Date(iso) : new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
-  if (Number.isNaN(d.getTime())) return '';
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${y}-${m}-${day}T${hh}:${mm}`;
-}
-
 export function safeUrl(url: string | null | undefined): string | null {
   if (!url) return null;
   const trimmed = url.trim();

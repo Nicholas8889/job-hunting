@@ -7,7 +7,6 @@ import type { DocumentStore } from './db/store.js';
 import { seedDefaultsIfNeeded } from './db/seed-master.js';
 import { JobHuntingRepo } from './db/repo.js';
 import { AuthService } from './auth/auth.js';
-import { EmailScheduler, type SendMailFn } from './mail/scheduler.js';
 import { createApiApp } from './routes/api.js';
 import * as defaultAiEngine from './ai/index.js';
 import * as defaultPdfEngine from './render/index.js';
@@ -33,9 +32,8 @@ export interface CreateAppOptions {
   store?: DocumentStore;
   aiEngine?: AiEngineModule;
   pdfEngine?: PdfEngineModule;
+  localWorkspace?: boolean;
   authNow?: () => number;
-  schedulerSendMail?: SendMailFn;
-  schedulerNow?: () => Date;
   serveStaticFiles?: boolean;
 }
 
@@ -44,7 +42,6 @@ export interface CreatedAppBundle {
   store: DocumentStore;
   repo: JobHuntingRepo;
   auth: AuthService;
-  scheduler: EmailScheduler;
 }
 
 /**
@@ -58,7 +55,8 @@ export async function createApp(options?: CreateAppOptions): Promise<CreatedAppB
   await seedDefaultsIfNeeded(store);
 
   const auth = new AuthService(store, { now: options?.authNow });
-  await auth.seedFromEnvIfConfigured();
+  const localWorkspace = !!options?.localWorkspace && store.driver === 'local' && !process.env.VERCEL;
+  if (!localWorkspace) await auth.seedFromEnvIfConfigured();
 
   const repo = new JobHuntingRepo(store);
 
@@ -68,14 +66,9 @@ export async function createApp(options?: CreateAppOptions): Promise<CreatedAppB
     console.log(`[startup] Marked ${interrupted.length} interrupted job(s) as error (Retry available).`);
   }
 
-  const scheduler = new EmailScheduler(repo, {
-    sendMail: options?.schedulerSendMail,
-    now: options?.schedulerNow,
-  });
-
   const app = createApiApp({
     repo,
-    scheduler,
+    localWorkspace,
     auth,
     aiEngine: options?.aiEngine ?? defaultAiEngine,
     pdfEngine: options?.pdfEngine ?? defaultPdfEngine,
@@ -117,5 +110,5 @@ export async function createApp(options?: CreateAppOptions): Promise<CreatedAppB
     });
   }
 
-  return { app, store, repo, auth, scheduler };
+  return { app, store, repo, auth };
 }
