@@ -11,19 +11,24 @@ import type {
   AiStageConfig,
   DocumentVersionRecord,
   ErrorCode,
+  MasterBundle,
   MasterSnapshot,
   PdfEngineModule,
   PortfolioOverrides,
   TailoredCv,
 } from '../../shared/types.js';
 import {
+  AddOnboardingTextSourceSchema,
   AiStageConfigSchema,
   ApplySelectedRequestSchema,
   AuthLoginRequestSchema,
   AuthSetupRequestSchema,
   CreateApplicationRequestSchema,
   DocTypeSchema,
+  ImportOnboardingRequestSchema,
   MarkAppliedSchema,
+  MasterBundleSchema,
+  OnboardingSourceTypeSchema,
   PartialAppSettingsSchema,
   RetryStageRequestSchema,
   RunIterateRequestSchema,
@@ -31,6 +36,7 @@ import {
   SaveFollowUpDraftSchema,
   UpdateApplicationStatusSchema,
   UpdateMasterDocumentsSchema,
+  UpdateOnboardingDraftSchema,
 } from '../../shared/schemas.js';
 import {
   AUTH_COOKIE_NAME,
@@ -43,12 +49,28 @@ import {
 import type { JobHuntingRepo } from '../db/repo.js';
 import { sseHub } from '../sse.js';
 import {
+  buildChatGptEditPrompt,
+  buildMasterSynthesisPrompt,
+  parseAndValidateChatGptImport,
+  parseOnboardingFileSource,
+  parseOnboardingTextOrUrlSource,
+  runMasterSynthesis,
+} from '../ai/index.js';
+import {
+  AgentQueueService,
+  DEVICE_TOKEN_PREFIX,
+  isLocalBridgeCli,
+} from '../agent/queue.js';
+import { chainNextApplicationStage } from '../agent/chaining.js';
+import { createAgentRouter } from './agent.js';
+import {
   getMasterPdfOutputPath,
   getPdfOutputPath,
   parseDataUrl,
   saveJsonArtifact,
   saveSourceScreenshot,
 } from '../storage/files.js';
+import { deleteOnboardingFile } from '../storage/onboarding-files.js';
 
 export interface ApiDependencies {
   localWorkspace?: boolean;
@@ -86,13 +108,69 @@ function isValidLocalPath(p: string): boolean {
   return Boolean(p && fs.existsSync(p));
 }
 
+const API_KEY_MASK = '********';
+
+function maskApiKeys(keys: { vercel_gateway_key: string; gemini_api_key: string; openai_api_key: string }) {
+  return {
+    vercel_gateway_key: keys.vercel_gateway_key ? API_KEY_MASK : '',
+    gemini_api_key: keys.gemini_api_key ? API_KEY_MASK : '',
+    openai_api_key: keys.openai_api_key ? API_KEY_MASK : '',
+  };
+}
+
+function mergeMaskedApiKeys(
+  existing: { vercel_gateway_key: string; gemini_api_key: string; openai_api_key: string },
+  incoming?: { vercel_gateway_key?: string; gemini_api_key?: string; openai_api_key?: string }
+) {
+  if (!incoming) return existing;
+  return {
+    vercel_gateway_key:
+      incoming.vercel_gateway_key !== undefined && incoming.vercel_gateway_key !== API_KEY_MASK
+        ? incoming.vercel_gateway_key
+        : existing.vercel_gateway_key,
+    gemini_api_key:
+      incoming.gemini_api_key !== undefined && incoming.gemini_api_key !== API_KEY_MASK
+        ? incoming.gemini_api_key
+        : existing.gemini_api_key,
+    openai_api_key:
+      incoming.openai_api_key !== undefined && incoming.openai_api_key !== API_KEY_MASK
+        ? incoming.openai_api_key
+        : existing.openai_api_key,
+  };
+}
+
+function buildAllowedOrigins(): Set<string> {
+  const allowed = new Set<string>();
+  const envList = process.env.ALLOWED_ORIGINS ?? '';
+  for (const part of envList.split(',')) {
+    const trimmed = part.trim().replace(/\/+$/, '');
+    if (trimmed) allowed.add(trimmed);
+  }
+  const pub = process.env.PUBLIC_APP_URL?.trim().replace(/\/+$/, '');
+  if (pub) allowed.add(pub);
+  const vercelUrl = process.env.VERCEL_URL?.trim();
+  if (vercelUrl) {
+    allowed.add(vercelUrl.startsWith('http') ? vercelUrl.replace(/\/+$/, '') : `https://${vercelUrl}`);
+  }
+  if (!process.env.VERCEL) {
+    allowed.add('http://localhost:5173');
+    allowed.add('http://127.0.0.1:5173');
+    allowed.add('http://localhost:3456');
+    allowed.add('http://127.0.0.1:3456');
+  }
+  return allowed;
+}
+
 function extractSessionToken(cookieHeader: string | undefined, authHeader: string | undefined): string | null {
   const cookies = parseCookieHeader(cookieHeader);
-  if (cookies[AUTH_COOKIE_NAME]) {
-    return cookies[AUTH_COOKIE_NAME];
+  if (cookies[AUTH_COOKIE_NAME] && !cookies[AUTH_COOKIE_NAME]!.startsWith(DEVICE_TOKEN_PREFIX)) {
+    return cookies[AUTH_COOKIE_NAME]!;
   }
   if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
-    return authHeader.slice(7).trim() || null;
+    const bearer = authHeader.slice(7).trim();
+    if (bearer && !bearer.startsWith(DEVICE_TOKEN_PREFIX)) {
+      return bearer;
+    }
   }
   return null;
 }
@@ -143,6 +221,39 @@ export function createApiApp(deps: ApiDependencies): Hono {
         }
       });
     appQueues.set(appId, next);
+    if (process.env.VERCEL) {
+      try {
+        waitUntil(next);
+      } catch {
+        // Fallback safely when running outside Vercel request lifecycle (e.g. unit tests)
+      }
+    }
+  }
+
+  let onboardingQueue: Promise<void> = Promise.resolve();
+
+  function enqueueOnboardingJob(
+    restoreStatus: 'not_started' | 'reviewing' | 'ready',
+    task: () => Promise<void>
+  ): void {
+    const next = onboardingQueue
+      .catch(() => {
+        // Keep queue alive even after a prior failed job
+      })
+      .then(async () => {
+        try {
+          await task();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const failed = await repo.updateOnboardingState({
+            status: restoreStatus,
+            activity_text: null,
+            error_message: message,
+          });
+          sseHub.emit('onboarding:updated', failed);
+        }
+      });
+    onboardingQueue = next;
     if (process.env.VERCEL) {
       try {
         waitUntil(next);
@@ -258,8 +369,258 @@ export function createApiApp(deps: ApiDependencies): Hono {
       return next();
     });
   } else {
-    app.use('/api/*', cors({ credentials: true, origin: (origin) => origin || '*' }));
+    const allowedOrigins = buildAllowedOrigins();
+    app.use('/api/agent/*', cors({ credentials: false, origin: (origin) => (origin && allowedOrigins.has(origin) ? origin : null) }));
+    app.use('/api/*', async (c, next) => {
+      if (c.req.path.startsWith('/api/agent/')) return next();
+      return cors({
+        credentials: true,
+        origin: (origin) => (origin && allowedOrigins.has(origin) ? origin : null),
+      })(c, next);
+    });
   }
+
+  /* ------------------------------------------------------------------------
+   * Outbound Go Companion Bridge Queue & Router (/api/agent/*)
+   * ------------------------------------------------------------------------ */
+
+  const agentQueue: AgentQueueService = new AgentQueueService(repo.getStore(), {
+    callbacks: {
+      onDeviceUpdated(device) {
+        sseHub.emit('companion:updated', device);
+      },
+      async onJobFailed(job, errorCode, errorMessage) {
+        if (job.target_kind === 'onboarding') {
+          const current = await repo.getOnboardingState();
+          const failed = await repo.updateOnboardingState({
+            status: current.draft ? 'reviewing' : 'not_started',
+            activity_text: null,
+            error_message: errorMessage,
+            active_job_id: null,
+            active_device_id: null,
+            active_device_name: null,
+            queued_at: null,
+          });
+          sseHub.emit('onboarding:updated', failed);
+          return;
+        }
+        if (job.application_id) {
+          // Soft-fail rule: if company research fails with non-model_unavailable error and write_docs is chained,
+          // save partial fallback and continue tailoring CV/Portfolio automatically.
+          if (
+            job.stage === 'research' &&
+            errorCode !== 'model_unavailable' &&
+            job.pipeline_chain.includes('write_docs')
+          ) {
+            const appRow = await repo.getApplication(job.application_id);
+            if (appRow?.job_data) {
+              const partialCompany = {
+                company_name: appRow.job_data.company_name || appRow.company_name,
+                industry: '',
+                summary: '',
+                products_services: [],
+                target_customers: [],
+                sources: [],
+                partial: true,
+                notes: errorMessage,
+              };
+              await repo.updateApplication(job.application_id, { company_data: partialCompany });
+              await repo.addActivityLog(
+                job.application_id,
+                `Riset perusahaan sebagian (${errorMessage}) — lanjut menyusun dokumen.`
+              );
+              await chainNextApplicationStage({
+                repo,
+                agentQueue,
+                completedJob: job,
+                overrideCompanyData: partialCompany,
+              });
+              return;
+            }
+          }
+          const updated = await repo.updateApplication(job.application_id, {
+            substatus: 'error',
+            error_stage: job.stage,
+            error_code: errorCode,
+            error_message: errorMessage,
+            activity_text: null,
+            active_job_id: null,
+            active_device_id: null,
+            active_device_name: null,
+            queued_at: null,
+          });
+          const log = await repo.addActivityLog(job.application_id, `Kendala (${job.stage}): ${errorMessage}`);
+          sseHub.emit('application:updated', updated, job.application_id);
+          sseHub.emit('activity:added', log, job.application_id);
+        }
+      },
+      async onJobCancelled(job) {
+        if (job.target_kind === 'onboarding') {
+          const current = await repo.getOnboardingState();
+          const next = await repo.updateOnboardingState({
+            status: current.draft ? 'reviewing' : 'not_started',
+            activity_text: null,
+            active_job_id: null,
+            active_device_id: null,
+            active_device_name: null,
+            queued_at: null,
+          });
+          sseHub.emit('onboarding:updated', next);
+          return;
+        }
+        if (job.application_id) {
+          const existing = await repo.getApplication(job.application_id);
+          if (existing) {
+            const updated = await repo.updateApplication(job.application_id, {
+              substatus: existing.stage === 'review' ? 'waiting' : 'idle',
+              activity_text: null,
+              active_job_id: null,
+              active_device_id: null,
+              active_device_name: null,
+              queued_at: null,
+            });
+            const log = await repo.addActivityLog(job.application_id, `Tugas ${job.stage} dibatalkan.`);
+            sseHub.emit('application:updated', updated, job.application_id);
+            sseHub.emit('activity:added', log, job.application_id);
+          }
+        }
+      },
+      async onJobSucceeded(job, parsed): Promise<import('../../shared/types.js').AgentJobDoc | null> {
+        if (job.target_kind === 'onboarding' && job.stage === 'master_synthesis') {
+          const { MasterSynthesisResultSchema } = await import('../../shared/schemas.js');
+          const result = MasterSynthesisResultSchema.parse(parsed);
+          const saved = await repo.saveOnboardingDraft(result, 'reviewing');
+          const cleared = await repo.updateOnboardingState({
+            active_job_id: null,
+            active_device_id: null,
+            active_device_name: null,
+            queued_at: null,
+          });
+          sseHub.emit('onboarding:updated', cleared ?? saved);
+          return null;
+        }
+        if (!job.application_id) return null;
+
+        const appId = job.application_id;
+        if (job.stage === 'extract') {
+          const extracted = parsed as import('../../shared/types.js').ExtractedJob;
+          if (extracted.status !== 'ok') {
+            const errCode: ErrorCode = extracted.status === 'login_wall' ? 'login_wall' : 'unreadable';
+            const updated = await repo.updateApplication(appId, {
+              substatus: 'error',
+              error_stage: 'extract_research',
+              error_code: errCode,
+              error_message: extracted.error_reason || 'Lowongan tidak dapat dibaca.',
+              activity_text: null,
+              active_job_id: null,
+              active_device_id: null,
+              active_device_name: null,
+              queued_at: null,
+            });
+            sseHub.emit('application:updated', updated, appId);
+            return null;
+          }
+          await repo.updateApplication(appId, {
+            role_title: extracted.role_title || 'Role',
+            company_name: extracted.company_name || 'Company',
+            job_data: extracted,
+            activity_text: 'Meriset perusahaan di laptop companion…',
+          });
+          if (job.pipeline_chain.length > 0) {
+            return chainNextApplicationStage({
+              repo,
+              agentQueue,
+              completedJob: job,
+              overrideJobData: extracted,
+            });
+          }
+        } else if (job.stage === 'research') {
+          const companyData = parsed as import('../../shared/types.js').CompanyResearch;
+          await repo.updateApplication(appId, {
+            company_data: companyData,
+            activity_text: 'Menyusun CV & Portfolio di laptop companion…',
+          });
+          if (job.pipeline_chain.length > 0) {
+            return chainNextApplicationStage({
+              repo,
+              agentQueue,
+              completedJob: job,
+              overrideCompanyData: companyData,
+            });
+          }
+        } else if (job.stage === 'write_docs') {
+          const docs = parsed as import('../../shared/types.js').TailoredDocsResult;
+          await repo.saveDocumentVersion({ application_id: appId, doc_type: 'cv', content: docs.cv as unknown as Record<string, unknown>, created_by: 'ai_initial' });
+          await repo.saveDocumentVersion({ application_id: appId, doc_type: 'portfolio', content: docs.portfolio_overrides as unknown as Record<string, unknown>, created_by: 'ai_initial' });
+          const updated = await repo.updateApplication(appId, {
+            stage: 'review',
+            substatus: 'waiting',
+            waiting_action: 'Review dokumen',
+            activity_text: null,
+            error_stage: null,
+            error_message: null,
+            error_code: null,
+            active_job_id: null,
+            active_device_id: null,
+            active_device_name: null,
+            queued_at: null,
+          });
+          sseHub.emit('application:updated', updated, appId);
+          return null;
+        } else if (job.stage === 'motivation_letter') {
+          const saved = await repo.saveDocumentVersion({ application_id: appId, doc_type: 'motivation_letter', content: parsed, created_by: 'ai_initial' });
+          sseHub.emit('documents:updated', { doc_type: 'motivation_letter', version: saved }, appId);
+        } else if (job.stage === 'iterate') {
+          const run = await repo.saveIterateRun({
+            application_id: appId,
+            cli: job.ai_config.cli,
+            model: job.ai_config.model,
+            feedback: parsed as import('../../shared/types.js').IterateFeedback,
+          });
+          sseHub.emit('iterate:completed', run, appId);
+        } else if (job.stage === 'apply_revision') {
+          const rev = parsed as import('../../shared/types.js').ApplyRevisionResult;
+          await repo.saveDocumentVersion({ application_id: appId, doc_type: 'cv', content: rev.cv as unknown as Record<string, unknown>, created_by: 'ai_revision' });
+          await repo.saveDocumentVersion({ application_id: appId, doc_type: 'portfolio', content: rev.portfolio_overrides as unknown as Record<string, unknown>, created_by: 'ai_revision' });
+        } else if (job.stage === 'contact_research') {
+          const res = parsed as import('../../shared/types.js').ContactsResult;
+          const safe = (res.contacts ?? []).filter((ct) => /^https?:\/\//i.test(ct.source_url));
+          const saved = await repo.replaceContacts(appId, safe);
+          sseHub.emit('contacts:updated', saved, appId);
+        } else if (job.stage === 'followup_drafts') {
+          const saved = await repo.saveFollowUpDraft({
+            application_id: appId,
+            contact_id: (job.payload.context_meta?.contact_id as string | null) ?? null,
+            drafts: parsed as import('../../shared/types.js').FollowUpDrafts,
+          });
+          sseHub.emit('followup:updated', saved, appId);
+        }
+
+        // Clear active remote state if no chained next stage
+        const appRow = await repo.getApplication(appId);
+        if (appRow && job.pipeline_chain.length === 0) {
+          const updated = await repo.updateApplication(appId, {
+            substatus: appRow.stage === 'review' ? 'waiting' : 'idle',
+            activity_text: null,
+            active_job_id: null,
+            active_device_id: null,
+            active_device_name: null,
+            queued_at: null,
+          });
+          sseHub.emit('application:updated', updated, appId);
+        }
+        return null;
+      },
+    },
+  });
+
+  const agentRouter = createAgentRouter({
+    agentQueue,
+    resolveSessionUser: async (c) => {
+      const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+      return auth.verifySession(token);
+    },
+  });
 
   /* ------------------------------------------------------------------------
    * Public Health & Auth Endpoints
@@ -268,6 +629,8 @@ export function createApiApp(deps: ApiDependencies): Hono {
   app.get('/api/health', (c) => {
     return c.json({ ok: true, timestamp: new Date().toISOString() });
   });
+
+  app.route('/api/agent', agentRouter);
 
   app.get('/api/auth/status', async (c) => {
     const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
@@ -346,7 +709,12 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
   app.use('/api/*', async (c, next) => {
     const p = c.req.path;
-    if (deps.localWorkspace || p === '/api/health' || p.startsWith('/api/auth/')) {
+    if (
+      deps.localWorkspace ||
+      p === '/api/health' ||
+      p.startsWith('/api/auth/') ||
+      p.startsWith('/api/agent/')
+    ) {
       return next();
     }
     const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
@@ -1065,12 +1433,368 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   /* ------------------------------------------------------------------------
+   * Master Onboarding & ChatGPT Option A Sync
+   * ------------------------------------------------------------------------ */
+
+  app.get('/api/onboarding', async (c) => {
+    return c.json(await repo.getOnboardingState());
+  });
+
+  app.post('/api/onboarding/sources', async (c) => {
+    const contentType = c.req.header('content-type') ?? '';
+    try {
+      let source;
+      if (contentType.includes('multipart/form-data')) {
+        const formData = await c.req.formData();
+        const rawType = String(formData.get('source_type') ?? '');
+        const parsedType = OnboardingSourceTypeSchema.safeParse(rawType);
+        if (!parsedType.success) {
+          return c.json({ error: 'source_type tidak valid (gunakan cv, portfolio, linkedin, atau other).' }, 400);
+        }
+        const rawLabel = formData.get('label');
+        const label = typeof rawLabel === 'string' && rawLabel.trim() ? rawLabel.trim() : undefined;
+        const fileEntry = formData.get('file');
+        if (!fileEntry || typeof fileEntry === 'string' || typeof fileEntry.arrayBuffer !== 'function') {
+          return c.json({ error: 'File wajib diunggah.' }, 400);
+        }
+        const originalName = 'name' in fileEntry && typeof fileEntry.name === 'string' && fileEntry.name.trim()
+          ? fileEntry.name
+          : 'source';
+        const buffer = Buffer.from(await fileEntry.arrayBuffer());
+        source = await parseOnboardingFileSource({
+          sourceType: parsedType.data,
+          originalName,
+          mimeType: fileEntry.type || undefined,
+          buffer,
+          label,
+        });
+      } else {
+        const body = await c.req.json().catch(() => null);
+        const parsed = AddOnboardingTextSourceSchema.safeParse(body);
+        if (!parsed.success) {
+          return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid source input' }, 400);
+        }
+        source = await parseOnboardingTextOrUrlSource({
+          sourceType: parsed.data.source_type,
+          inputKind: parsed.data.input_kind,
+          text: parsed.data.text,
+          url: parsed.data.url,
+          label: parsed.data.label,
+        });
+      }
+
+      const state = await repo.addOnboardingSource(source);
+      sseHub.emit('onboarding:updated', state);
+      return c.json({ source, state }, 201);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Gagal memproses sumber onboarding.' }, 400);
+    }
+  });
+
+  app.delete('/api/onboarding/sources/:sourceId', async (c) => {
+    const sourceId = c.req.param('sourceId');
+    const { removed, state } = await repo.removeOnboardingSource(sourceId);
+    if (!removed) {
+      return c.json({ error: 'Sumber tidak ditemukan.' }, 404);
+    }
+    deleteOnboardingFile(removed.file_path);
+    if (removed.image_path && removed.image_path !== removed.file_path) {
+      deleteOnboardingFile(removed.image_path);
+    }
+    sseHub.emit('onboarding:updated', state);
+    return c.json({ state });
+  });
+
+  app.post('/api/onboarding/generate', async (c) => {
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
+    const rawBody = await c.req.text();
+    let aiOverride: AiStageConfig | undefined;
+    if (rawBody.trim()) {
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(rawBody);
+      } catch {
+        return c.json({ error: 'Body JSON tidak valid.' }, 400);
+      }
+      const parsed = RetryStageRequestSchema.safeParse(parsedJson);
+      if (!parsed.success) {
+        return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid ai_override' }, 400);
+      }
+      aiOverride = parsed.data.ai_override;
+    }
+
+    const state = await repo.getOnboardingState();
+    if (state.status === 'drafting' || state.status === 'waiting_agent') {
+      return c.json({ error: 'Sintesis master sedang berjalan atau menunggu laptop companion.' }, 409);
+    }
+    const hasReadableSource = state.sources.some(
+      (s) => s.raw_text.trim().length > 0 || Boolean(s.image_path)
+    );
+    if (!hasReadableSource) {
+      return c.json(
+        { error: 'Belum ada sumber terbaca (teks atau gambar). Tambahkan minimal satu sumber dulu.' },
+        400
+      );
+    }
+
+    const settings = await repo.getSettings();
+    const effectiveConfig = aiOverride ?? settings.ai_stages.master_synthesis ?? settings.ai_stages.write_docs;
+
+    // On Vercel / remote mode, delegate local CLI (`codex` / `agy`) execution to the Go Companion Bridge queue
+    if (!deps.localWorkspace && process.env.VERCEL && isLocalBridgeCli(effectiveConfig.cli)) {
+      const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+      const sessionUser = await auth.verifySession(token);
+      if (!sessionUser) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
+      const prompt = buildMasterSynthesisPrompt(state.sources);
+      const job = await agentQueue.enqueueJob({
+        user_id: sessionUser.id,
+        target_kind: 'onboarding',
+        application_id: null,
+        stage: 'master_synthesis',
+        ai_config: { cli: effectiveConfig.cli, model: effectiveConfig.model },
+        prompt,
+        timeout_ms: 240_000,
+      });
+      const queuedState = await repo.updateOnboardingState({
+        status: 'waiting_agent',
+        activity_text: 'Menunggu laptop companion terhubung…',
+        error_message: null,
+        active_job_id: job.id,
+        active_device_id: null,
+        active_device_name: null,
+        queued_at: job.created_at,
+      });
+      sseHub.emit('onboarding:updated', queuedState);
+      return c.json({ state: queuedState }, 202);
+    }
+
+    const draftingState = await repo.updateOnboardingState({
+      status: 'drafting',
+      activity_text: 'Menyiapkan sintesis Master dari sumber awal…',
+      error_message: null,
+      active_job_id: null,
+      active_device_id: null,
+      active_device_name: null,
+      queued_at: null,
+    });
+    sseHub.emit('onboarding:updated', draftingState);
+
+    const restoreStatus = draftingState.draft ? 'reviewing' : 'not_started';
+    enqueueOnboardingJob(restoreStatus, async () => {
+      const result = await runMasterSynthesis({
+        sources: draftingState.sources,
+        settings,
+        aiOverride,
+        oidcToken,
+        onLog: async (msg) => {
+          const s = await repo.updateOnboardingState({ activity_text: msg });
+          sseHub.emit('onboarding:updated', s);
+        },
+      });
+      const saved = await repo.saveOnboardingDraft(result, 'reviewing');
+      sseHub.emit('onboarding:updated', saved);
+    });
+
+    return c.json({ state: draftingState }, 202);
+  });
+
+  app.get('/api/onboarding/export', async (c) => {
+    const rawFormat = c.req.query('format') ?? 'prompt';
+    if (rawFormat !== 'prompt' && rawFormat !== 'json') {
+      return c.json({ error: 'Parameter format tidak valid (gunakan prompt atau json).' }, 400);
+    }
+    const rawSource = c.req.query('source') ?? 'draft';
+    if (rawSource !== 'draft' && rawSource !== 'master') {
+      return c.json({ error: 'Parameter source tidak valid (gunakan draft atau master).' }, 400);
+    }
+
+    const state = await repo.getOnboardingState();
+    const useDraft = rawSource === 'draft' && state.draft !== null;
+    const bundle: MasterBundle = useDraft && state.draft
+      ? {
+          schema_version: 1,
+          master_cv: state.draft.master_cv,
+          master_fact_bank: state.draft.master_fact_bank,
+          master_portfolio: state.draft.master_portfolio,
+        }
+      : await repo.getMasterBundle();
+
+    if (rawFormat === 'json') {
+      return new Response(JSON.stringify(bundle, null, 2), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="master-bundle.json"',
+        },
+      });
+    }
+
+    const prompt = buildChatGptEditPrompt({
+      bundle,
+      conflicts: rawSource === 'draft' ? state.draft?.conflicts : undefined,
+      missingInfo: rawSource === 'draft' ? state.draft?.missing_info : undefined,
+    });
+    return c.json({ prompt, filename: 'chatgpt-master-prompt.txt' });
+  });
+
+  app.post('/api/onboarding/import', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = ImportOnboardingRequestSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid import payload' }, 400);
+    }
+
+    const rawTarget =
+      body && typeof body === 'object' && 'target' in body
+        ? (body as { target?: unknown }).target
+        : undefined;
+    if (rawTarget !== undefined && rawTarget !== 'draft' && rawTarget !== 'master') {
+      return c.json({ error: 'Parameter target tidak valid (gunakan draft atau master).' }, 400);
+    }
+    const target: 'draft' | 'master' = rawTarget === 'master' ? 'master' : 'draft';
+
+    const state = await repo.getOnboardingState();
+    const currentBundle: MasterBundle =
+      target === 'draft' && state.draft
+        ? {
+            schema_version: 1,
+            master_cv: state.draft.master_cv,
+            master_fact_bank: state.draft.master_fact_bank,
+            master_portfolio: state.draft.master_portfolio,
+          }
+        : await repo.getMasterBundle();
+
+    const result = parseAndValidateChatGptImport({
+      rawText: parsed.data.raw_text,
+      currentBundle,
+    });
+
+    if (result.valid && result.bundle && parsed.data.apply) {
+      if (target === 'master') {
+        await repo.updateMasterDocuments({
+          master_cv: result.bundle.master_cv,
+          master_fact_bank: result.bundle.master_fact_bank,
+          master_portfolio: result.bundle.master_portfolio,
+        });
+      } else {
+        const savedState = await repo.saveOnboardingDraft(
+          {
+            master_cv: result.bundle.master_cv,
+            master_fact_bank: result.bundle.master_fact_bank,
+            master_portfolio: result.bundle.master_portfolio,
+            conflicts: state.draft?.conflicts ?? [],
+            missing_info: state.draft?.missing_info ?? [],
+          },
+          'reviewing'
+        );
+        sseHub.emit('onboarding:updated', savedState);
+      }
+      return c.json({ ...result, applied: true });
+    }
+
+    return c.json(result);
+  });
+
+  app.put('/api/onboarding/draft', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const parsed = UpdateOnboardingDraftSchema.safeParse(body);
+    if (!parsed.success) {
+      return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid draft payload' }, 400);
+    }
+    const existing = await repo.getOnboardingState();
+    const state = await repo.saveOnboardingDraft(
+      {
+        master_cv: parsed.data.master_cv,
+        master_fact_bank: parsed.data.master_fact_bank,
+        master_portfolio: parsed.data.master_portfolio,
+        conflicts: parsed.data.conflicts ?? existing.draft?.conflicts ?? [],
+        missing_info: parsed.data.missing_info ?? existing.draft?.missing_info ?? [],
+      },
+      'reviewing'
+    );
+    sseHub.emit('onboarding:updated', state);
+    return c.json({ state });
+  });
+
+  app.post('/api/onboarding/finalize', async (c) => {
+    const rawBody = await c.req.text();
+    let bundle: MasterBundle | undefined;
+    if (rawBody.trim()) {
+      let body: unknown;
+      try {
+        body = JSON.parse(rawBody);
+      } catch {
+        return c.json({ error: 'Body JSON tidak valid.' }, 400);
+      }
+      if (body && typeof body === 'object' && 'bundle' in body && (body as { bundle?: unknown }).bundle !== undefined) {
+        const parsed = MasterBundleSchema.safeParse((body as { bundle: unknown }).bundle);
+        if (!parsed.success) {
+          return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid master bundle' }, 400);
+        }
+        bundle = parsed.data;
+      }
+    }
+
+    const current = await repo.getOnboardingState();
+    if (!bundle && !current.draft) {
+      return c.json(
+        { error: 'Belum ada draft Master untuk difinalisasi. Buat draft atau impor bundle terlebih dahulu.' },
+        400
+      );
+    }
+
+    try {
+      const state = await repo.finalizeOnboarding(bundle);
+      sseHub.emit('onboarding:updated', state);
+      return c.json({ state });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : 'Finalisasi onboarding gagal.' }, 400);
+    }
+  });
+
+  app.post('/api/onboarding/reopen', async (c) => {
+    const state = await repo.reopenOnboarding();
+    sseHub.emit('onboarding:updated', state);
+    return c.json({ state });
+  });
+
+  app.post('/api/onboarding/skip', async (c) => {
+    const state = await repo.skipOnboarding();
+    sseHub.emit('onboarding:updated', state);
+    return c.json({ state });
+  });
+
+  app.post('/api/onboarding/cancel', async (c) => {
+    const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+    const sessionUser = deps.localWorkspace ? { id: 'local' } : await auth.verifySession(token);
+    if (!sessionUser) return c.json({ error: 'Unauthorized' }, 401);
+    await agentQueue.cancelJobs({ userId: sessionUser.id, targetKind: 'onboarding' });
+    const state = await repo.getOnboardingState();
+    return c.json({ state });
+  });
+
+  app.post('/api/applications/:id/cancel', async (c) => {
+    const appId = c.req.param('id');
+    const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+    const sessionUser = deps.localWorkspace ? { id: 'local' } : await auth.verifySession(token);
+    if (!sessionUser) return c.json({ error: 'Unauthorized' }, 401);
+    await agentQueue.cancelJobs({ userId: sessionUser.id, targetKind: 'application', applicationId: appId });
+    const application = await repo.getApplication(appId);
+    return c.json({ application });
+  });
+
+  /* ------------------------------------------------------------------------
    * Settings & AI Discovery
    * ------------------------------------------------------------------------ */
 
   app.get('/api/settings', async (c) => {
     const { smtp, ...settings } = await repo.getSettings();
-    return c.json(settings);
+    return c.json({
+      ...settings,
+      ai_api_keys: maskApiKeys(settings.ai_api_keys),
+    });
   });
 
   app.put('/api/settings', async (c) => {
@@ -1079,9 +1803,17 @@ export function createApiApp(deps: ApiDependencies): Hono {
     if (!parsed.success) {
       return c.json({ error: parsed.error.issues[0]?.message ?? 'Invalid settings' }, 400);
     }
-    const { smtp, ...patch } = parsed.data;
-    const { smtp: _legacy, ...updated } = await repo.updateSettings(patch);
-    return c.json(updated);
+    const existing = await repo.getSettings();
+    const { smtp, ai_api_keys, ...patch } = parsed.data;
+    const mergedKeys = mergeMaskedApiKeys(existing.ai_api_keys, ai_api_keys);
+    const { smtp: _legacy, ...updated } = await repo.updateSettings({
+      ...patch,
+      ai_api_keys: mergedKeys,
+    });
+    return c.json({
+      ...updated,
+      ai_api_keys: maskApiKeys(updated.ai_api_keys),
+    });
   });
 
   app.get('/api/ai/discovery', async (c) => {
@@ -1093,6 +1825,18 @@ export function createApiApp(deps: ApiDependencies): Hono {
         apiKeys: settings.ai_api_keys,
         oidcToken,
       });
+      if (!deps.localWorkspace && process.env.VERCEL) {
+        const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+        const sessionUser = await auth.verifySession(token);
+        if (sessionUser) {
+          const bridgeClis = await agentQueue.getMergedDiscoveryClis(sessionUser.id);
+          const merged = [
+            ...result.clis.filter((cli) => cli.cli !== 'codex' && cli.cli !== 'agy'),
+            ...bridgeClis,
+          ];
+          return c.json({ ...result, clis: merged });
+        }
+      }
       return c.json(result);
     } catch (err) {
       return c.json(
@@ -1128,7 +1872,8 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   // Expose helpers for testing
-  (app as unknown as { __auth?: AuthService }).__auth = auth;
+  (app as unknown as { __auth?: AuthService; __agentQueue?: AgentQueueService }).__auth = auth;
+  (app as unknown as { __auth?: AuthService; __agentQueue?: AgentQueueService }).__agentQueue = agentQueue;
 
   return app;
 }

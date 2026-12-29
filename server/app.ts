@@ -60,10 +60,13 @@ export async function createApp(options?: CreateAppOptions): Promise<CreatedAppB
 
   const repo = new JobHuntingRepo(store);
 
-  // Recover cleanly from any interrupted `running` jobs before shutdown
-  const interrupted = await repo.markInterruptedJobsOnStartup();
-  if (interrupted.length > 0 && !process.env.VITEST) {
-    console.log(`[startup] Marked ${interrupted.length} interrupted job(s) as error (Retry available).`);
+  // Recover cleanly from any interrupted `running` jobs on local server restart only.
+  // On Vercel, cold starts run concurrently with active cloud/agent jobs and must not reset them.
+  if (!process.env.VERCEL) {
+    const interrupted = await repo.markInterruptedJobsOnStartup();
+    if (interrupted.length > 0 && !process.env.VITEST) {
+      console.log(`[startup] Marked ${interrupted.length} interrupted job(s) as error (Retry available).`);
+    }
   }
 
   const app = createApiApp({

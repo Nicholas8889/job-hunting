@@ -1009,3 +1009,644 @@
 @media (max-width: 355px) {
   .topbar-mark { display: none; }
 }
+
+/* --------------------------------------------------------------------------
+ * Master Onboarding Wizard & ChatGPT Sync Panel
+ * -------------------------------------------------------------------------- */
+
+.onboarding-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--paper);
+}
+
+.onboarding-header-pill {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  background: var(--yellow);
+  color: var(--ink);
+  border: 1.5px solid var(--border-strong);
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+}
+
+.onboarding-main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 28px 20px 56px;
+}
+
+.onboarding-container {
+  max-width: 1020px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.onboarding-stepper {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.onboarding-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1.5px solid var(--border-grid);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.onboarding-step:disabled {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.onboarding-step.is-active {
+  border-color: var(--border-strong);
+  background: var(--yellow);
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.onboarding-step.is-done {
+  border-color: var(--green);
+  background: var(--green-bg);
+  color: var(--green);
+}
+
+.onboarding-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1.5px solid currentColor;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: var(--radius-xs);
+}
+
+.onboarding-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.onboarding-hero {
+  background: var(--bg);
+  border: 2px solid var(--border-strong);
+  padding: 20px 24px;
+}
+
+.onboarding-hero h2 {
+  font-size: 26px;
+  font-weight: 900;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.onboarding-hero p {
+  margin: 8px 0 0;
+  color: var(--ink-secondary);
+  font-size: 14px;
+  max-width: 760px;
+}
+
+.onboarding-live-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.onboarding-error-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.onboarding-source-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.onboarding-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.onboarding-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+}
+
+.onboarding-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  line-height: 1.45;
+}
+
+.onboarding-card-desc code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  background: var(--bg-muted);
+  padding: 1px 4px;
+  border: 1px solid var(--border-light);
+}
+
+.onboarding-url-row {
+  display: flex;
+  gap: 6px;
+}
+
+.onboarding-url-row .field-input {
+  min-width: 0;
+  flex: 1;
+}
+
+.onboarding-hint {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  line-height: 1.35;
+}
+
+.onboarding-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.onboarding-source-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.onboarding-source-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.onboarding-source-item:last-child {
+  border-bottom: none;
+}
+
+.onboarding-source-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.onboarding-source-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.onboarding-type-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 2px 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-muted);
+  color: var(--ink);
+}
+
+.onboarding-type-badge.is-cv {
+  background: var(--yellow);
+}
+
+.onboarding-type-badge.is-portfolio {
+  background: var(--blue-bg);
+  border-color: var(--blue);
+  color: var(--blue);
+}
+
+.onboarding-type-badge.is-linkedin {
+  background: var(--bg);
+}
+
+.onboarding-kind-badge {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  border: 1px solid var(--border-grid);
+  padding: 2px 6px;
+  background: var(--bg-subtle);
+}
+
+.onboarding-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border: 1px solid var(--border-grid);
+}
+
+.onboarding-status-pill.is-ok {
+  background: var(--green-bg);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+
+.onboarding-status-pill.is-warn {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.onboarding-source-label {
+  font-size: 13.5px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.onboarding-source-meta {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  word-break: break-all;
+}
+
+.onboarding-source-warning {
+  margin-top: 4px;
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.onboarding-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bg);
+  border: 2px solid var(--border-strong);
+}
+
+.onboarding-ai-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.onboarding-action-buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.onboarding-callout-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.onboarding-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+}
+
+.onboarding-callout-list ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.onboarding-review-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.onboarding-nav-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-top: 6px;
+}
+
+/* ChatGPT Sync Panel */
+.chatgpt-sync-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.chatgpt-sync-panel.is-compact {
+  gap: 10px;
+}
+
+.chatgpt-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+}
+
+.chatgpt-error-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  word-break: break-word;
+}
+
+.chatgpt-valid-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chatgpt-diff-box {
+  border: 1px solid var(--border-grid);
+  background: var(--bg-subtle);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.chatgpt-diff-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-light);
+}
+
+.chatgpt-diff-kv {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.chatgpt-diff-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-muted);
+}
+
+.chatgpt-diff-old {
+  color: var(--ink-muted);
+  text-decoration: line-through;
+}
+
+.chatgpt-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 8px;
+}
+
+.chatgpt-diff-card {
+  background: var(--bg);
+  border: 1px solid var(--border-grid);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.chatgpt-diff-card-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.chatgpt-diff-card-nums {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  font-size: 15px;
+}
+
+.chatgpt-delta {
+  align-self: flex-start;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border: 1px solid var(--border-grid);
+  background: var(--bg-muted);
+  color: var(--ink-secondary);
+}
+
+.chatgpt-delta.is-up {
+  background: var(--green-bg);
+  border-color: var(--green-border);
+  color: var(--green);
+}
+
+.chatgpt-delta.is-down {
+  background: var(--amber-bg);
+  border-color: var(--amber-border);
+  color: var(--amber);
+}
+
+.chatgpt-diff-notes ul {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+@media (max-width: 900px) {
+  .onboarding-source-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .onboarding-main {
+    padding: 16px 12px 40px;
+  }
+  .onboarding-hero {
+    padding: 16px;
+  }
+  .onboarding-hero h2 {
+    font-size: 21px;
+  }
+  .onboarding-header-pill {
+    display: none;
+  }
+}
+
+/* --------------------------------------------------------------------------
+ * Go Companion Bridge & Device Pairing (/pair)
+ * -------------------------------------------------------------------------- */
+
+.companion-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 12px;
+  border: 2px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.companion-pill:hover {
+  background: var(--bg-subtle);
+}
+
+.companion-status-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.companion-status-dot.is-online {
+  background: var(--green, #16a34a);
+}
+
+.companion-status-dot.is-stale {
+  background: var(--amber, #d97706);
+}
+
+.companion-status-dot.is-offline {
+  background: var(--ink-faint, #9ca3af);
+}
+
+.companion-cmd-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 2px solid var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.companion-device-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border: 1.5px solid var(--border-light);
+  background: var(--bg);
+}
+
+.cli-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono, monospace);
+}
+
+.cli-chip.is-online {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.cli-chip.is-offline {
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+}
+
+.pair-card {
+  width: 100%;
+  max-width: 460px;
+  border: 2px solid var(--border-strong);
+  background: var(--bg);
+  box-shadow: 6px 6px 0 var(--ink);
+}
+
+.pair-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px;
+  border-bottom: 2px solid var(--border-strong);
+  background: var(--yellow, #fef08a);
+}
+
+.pair-card-body {
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pair-code-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 14px;
+  border: 2px dashed var(--border-strong);
+  background: var(--bg-subtle);
+  text-align: center;
+}
+
+@media (max-width: 600px) {
+  .companion-pill-label {
+    display: none;
+  }
+  .companion-pill {
+    padding: 0 9px;
+  }
+}

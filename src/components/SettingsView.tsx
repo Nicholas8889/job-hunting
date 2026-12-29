@@ -1,13 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Download, LogOut, RefreshCw, Save, X, Zap } from 'lucide-react';
+import { Download, LogOut, RefreshCw, RotateCcw, Save, Sparkles, X, Zap } from 'lucide-react';
 import type {
   AiApiKeys,
   AiCli,
   AiDiscoveryResult,
   AiStage,
+  AiStageConfig,
   AppSettings,
+  ChatGptImportResult,
   FullPortfolioData,
   MasterDocuments,
+  MasterOnboardingState,
   TailoredCv,
 } from '@shared/types';
 import { DEFAULT_VERCEL_AI_STAGES } from '@shared/schemas';
@@ -21,11 +24,19 @@ import { api } from '../lib/api';
 import { triggerDownload } from '../lib/format';
 import { CvEditor } from './editors/CvEditor';
 import { PortfolioEditor } from './editors/PortfolioEditor';
+import { ChatGptSyncPanel } from './onboarding/ChatGptSyncPanel';
+import { CompanionPanel } from './companion/CompanionPanel';
+import type { AgentDevicePublic } from '@shared/types';
 
-type SettingsTab = 'master' | 'ai' | 'preferences';
+type SettingsTab = 'master' | 'ai' | 'companion' | 'preferences';
 type MasterSubTab = 'cv' | 'portfolio' | 'fact_bank';
 
 const AI_STAGE_LABELS: { key: AiStage; label: string; desc: string }[] = [
+  {
+    key: 'master_synthesis',
+    label: 'Sintesis Master Onboarding',
+    desc: 'Menggabungkan CV, Portfolio, dan LinkedIn awal menjadi draft Master CV, Fact Bank, dan Portfolio.',
+  },
   {
     key: 'extract_research',
     label: 'Ekstraksi & riset perusahaan',
@@ -58,6 +69,10 @@ const AI_STAGE_LABELS: { key: AiStage; label: string; desc: string }[] = [
   },
 ];
 
+function getStageConfig(settings: AppSettings, stage: AiStage): AiStageConfig {
+  return settings.ai_stages[stage] ?? settings.ai_stages.write_docs;
+}
+
 interface SettingsViewProps {
   initialSettings: AppSettings | null;
   initialDiscovery: AiDiscoveryResult | null;
@@ -66,6 +81,12 @@ interface SettingsViewProps {
   onClose: () => void;
   onSettingsSaved: (next: AppSettings) => void;
   onDiscoveryRefreshed: (next: AiDiscoveryResult) => void;
+  onOpenOnboarding?: (nextState?: MasterOnboardingState) => void;
+  companionDevices?: AgentDevicePublic[];
+  companionLoading?: boolean;
+  onRefreshCompanion?: () => Promise<void>;
+  onRevokeCompanion?: (deviceId: string) => Promise<void>;
+  onOpenPairCode?: (code: string) => void;
   onNotify: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -77,10 +98,18 @@ export function SettingsView({
   onClose,
   onSettingsSaved,
   onDiscoveryRefreshed,
+  onOpenOnboarding,
+  companionDevices,
+  companionLoading,
+  onRefreshCompanion,
+  onRevokeCompanion,
+  onOpenPairCode,
   onNotify,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('master');
   const [masterSubTab, setMasterSubTab] = useState<MasterSubTab>('cv');
+  const [showChatGptSync, setShowChatGptSync] = useState(false);
+  const [reopeningOnboarding, setReopeningOnboarding] = useState(false);
 
   const [master, setMaster] = useState<MasterDocuments | null>(null);
   const [cvDraft, setCvDraft] = useState<TailoredCv | null>(null);
@@ -93,6 +122,22 @@ export function SettingsView({
   const [discovery, setDiscovery] = useState<AiDiscoveryResult | null>(initialDiscovery);
   const [refreshingDiscovery, setRefreshingDiscovery] = useState(false);
   const [saving, setSaving] = useState(false);
+
+  const reloadMaster = async (showSpinner = false) => {
+    if (showSpinner) setMasterLoading(true);
+    try {
+      const data = await api.getMaster();
+      setMaster(data);
+      setCvDraft(structuredClone(data.master_cv));
+      setPortfolioDraft(structuredClone(data.master_portfolio));
+      setFactBankDraft(data.master_fact_bank);
+      setMasterDirty(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memuat dokumen Master.', 'error');
+    } finally {
+      setMasterLoading(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -181,6 +226,31 @@ export function SettingsView({
     }
   };
 
+  const handleChatGptApplied = async (applied: ChatGptImportResult) => {
+    if (applied.bundle) {
+      setCvDraft(structuredClone(applied.bundle.master_cv));
+      setPortfolioDraft(structuredClone(applied.bundle.master_portfolio));
+      setFactBankDraft(applied.bundle.master_fact_bank);
+      setMasterDirty(false);
+    }
+    await reloadMaster(false);
+    setShowChatGptSync(false);
+  };
+
+  const handleReopenOnboarding = async () => {
+    setReopeningOnboarding(true);
+    try {
+      const res = await api.reopenOnboarding();
+      onNotify('Membuka ulang wizard pembangunan Master…', 'info');
+      onClose();
+      onOpenOnboarding?.(res.state);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal membuka ulang onboarding.', 'error');
+    } finally {
+      setReopeningOnboarding(false);
+    }
+  };
+
   const updateAiStage = (stage: AiStage, cli: AiCli, model?: string) => {
     if (!settingsDraft) return;
     const cliInfo = discovery?.clis.find((c) => c.cli === cli);
@@ -189,9 +259,9 @@ export function SettingsView({
       cliInfo?.models.find((m) => m.is_default) ??
       cliInfo?.models.find((m) => m.available) ??
       cliInfo?.models[0];
+    const currentCfg = getStageConfig(settingsDraft, stage);
     const nextModel =
-      model ??
-      (chosen ? pickPreferredModelValue(chosen) : settingsDraft.ai_stages[stage].model);
+      model ?? (chosen ? pickPreferredModelValue(chosen) : currentCfg.model);
     setSettingsDraft({
       ...settingsDraft,
       ai_stages: {
@@ -223,7 +293,7 @@ export function SettingsView({
       ...settingsDraft,
       ai_stages: { ...DEFAULT_VERCEL_AI_STAGES },
     });
-    onNotify('Semua 6 tahap diubah ke Vercel AI Gateway. Klik Simpan Pengaturan untuk menyimpan.', 'info');
+    onNotify('Semua tahap diubah ke Vercel AI Gateway. Klik Simpan Pengaturan untuk menyimpan.', 'info');
   };
 
   return (
@@ -269,6 +339,9 @@ export function SettingsView({
             [
               { key: 'master', label: 'Master' },
               { key: 'ai', label: 'AI' },
+              ...(onRefreshCompanion && onRevokeCompanion
+                ? [{ key: 'companion' as SettingsTab, label: 'Companion' }]
+                : []),
               { key: 'preferences', label: 'Preferensi' },
             ] as { key: SettingsTab; label: string }[]
           ).map((tab) => (
@@ -328,6 +401,22 @@ export function SettingsView({
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
+                    className={`btn-secondary btn-sm ${showChatGptSync ? 'btn-active-blue' : ''}`}
+                    onClick={() => setShowChatGptSync((v) => !v)}
+                  >
+                    <Sparkles size={13} /> Edit via ChatGPT
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={reopeningOnboarding}
+                    onClick={handleReopenOnboarding}
+                  >
+                    <RotateCcw size={13} />{' '}
+                    {reopeningOnboarding ? 'Membuka…' : 'Bangun ulang Master'}
+                  </button>
+                  <button
+                    type="button"
                     className="btn-secondary btn-sm"
                     onClick={() => triggerDownload(api.masterCvPdfUrl())}
                   >
@@ -342,6 +431,16 @@ export function SettingsView({
                   </button>
                 </div>
               </div>
+
+              {showChatGptSync && (
+                <ChatGptSyncPanel
+                  source="master"
+                  target="master"
+                  compact
+                  onApplied={handleChatGptApplied}
+                  onNotify={onNotify}
+                />
+              )}
 
               {masterLoading || !master ? (
                 <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>Memuat Master dokumen…</div>
@@ -506,7 +605,7 @@ export function SettingsView({
                 </div>
               )}
 
-              {/* 6-Stage Table */}
+              {/* 7-Stage Table */}
               <div className="section-box">
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                   <thead>
@@ -518,7 +617,7 @@ export function SettingsView({
                   </thead>
                   <tbody>
                     {AI_STAGE_LABELS.map((stage, idx) => {
-                      const cfg = settingsDraft.ai_stages[stage.key];
+                      const cfg = getStageConfig(settingsDraft, stage.key);
                       const cliInfo = discovery?.clis.find((c) => c.cli === cfg.cli);
                       const models = cliInfo?.models ?? [];
                       const matchesCurrent = models.some(
@@ -619,6 +718,19 @@ export function SettingsView({
 
             </div>
           )}
+          {activeTab === 'companion' && onRefreshCompanion && onRevokeCompanion && (
+            <CompanionPanel
+              devices={companionDevices ?? []}
+              loading={Boolean(companionLoading)}
+              onRefresh={onRefreshCompanion}
+              onRevoke={onRevokeCompanion}
+              onOpenManualCode={(code) => {
+                onClose();
+                onOpenPairCode?.(code);
+              }}
+              onNotify={onNotify}
+            />
+          )}
         </div>
 
         <div className="modal-footer">
@@ -634,7 +746,7 @@ export function SettingsView({
             >
               <Save size={14} /> {saving ? 'Menyimpan…' : 'Simpan Master'}
             </button>
-          ) : (
+          ) : activeTab === 'companion' ? null : (
             <button
               type="button"
               className="btn-primary"

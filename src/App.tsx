@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Plus, Settings } from 'lucide-react';
+import { Laptop, Plus, Settings } from 'lucide-react';
 import type {
   AiDiscoveryResult,
   AiStageConfig,
@@ -9,28 +9,44 @@ import type {
   ApplicationRecord,
   AuthResponse,
   AuthStatusResponse,
+  MasterOnboardingState,
   SseEventMessage,
 } from '@shared/types';
 import { AddApplicationModal } from './components/AddApplicationModal';
 import { ApplicationsTable } from './components/ApplicationsTable';
 import { AuthGate } from './components/AuthGate';
+import { CompanionModal } from './components/companion/CompanionModal';
+import { PairApprovalView } from './components/companion/PairApprovalView';
 import {
   ApplicationDetailDrawer,
   type DetailTab,
 } from './components/detail/ApplicationDetailDrawer';
+import { OnboardingWizard } from './components/onboarding/OnboardingWizard';
 import { SettingsView } from './components/SettingsView';
 import { ToastProvider, useToast } from './components/Toast';
+import { useCompanionStatus } from './hooks/useCompanionStatus';
 import { useSse, type LiveSyncMode } from './hooks/useSse';
 import { api, setUnauthorizedHandler } from './lib/api';
+import {
+  clearPairUrl,
+  parsePairRoute,
+  readPendingPairCode,
+  savePendingPairCode,
+} from './lib/route';
 
 function WorkspaceApp({
   username,
+  localWorkspace,
+  onOpenPairCode,
   onLogout,
 }: {
   username: string | null;
+  localWorkspace: boolean;
+  onOpenPairCode: (code: string) => void;
   onLogout?: () => Promise<void>;
 }) {
   const { pushToast } = useToast();
+  const companion = useCompanionStatus(!localWorkspace);
 
   const [applications, setApplications] = useState<ApplicationRecord[]>([]);
   const [filterVersion, setFilterVersion] = useState(0);
@@ -43,9 +59,11 @@ function WorkspaceApp({
 
   const [showAddModal, setShowAddModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showCompanionModal, setShowCompanionModal] = useState(false);
 
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [discovery, setDiscovery] = useState<AiDiscoveryResult | null>(null);
+  const [onboarding, setOnboarding] = useState<MasterOnboardingState | null>(null);
   const [syncMode, setSyncMode] = useState<LiveSyncMode>('sse');
 
   const selectedIdRef = useRef<string | null>(null);
@@ -63,6 +81,15 @@ function WorkspaceApp({
       if (request === listRequest.current) setLoadingList(false);
     }
   }, [pushToast]);
+
+  const loadOnboarding = useCallback(async () => {
+    try {
+      const state = await api.getOnboarding();
+      setOnboarding(state);
+    } catch {
+      // Non-fatal: keep workspace usable if onboarding endpoint is unavailable
+    }
+  }, []);
 
   const detailRequest = useRef(0);
   const loadDetail = useCallback(
@@ -87,9 +114,10 @@ function WorkspaceApp({
 
   useEffect(() => {
     loadApplications();
+    loadOnboarding();
     api.getSettings().then(setSettings).catch(() => {});
     api.discoverAi(false).then(setDiscovery).catch(() => {});
-  }, [loadApplications]);
+  }, [loadApplications, loadOnboarding]);
 
   // Real-time updates while the workspace is open.
   const hasConnected = useRef(false);
@@ -102,7 +130,18 @@ function WorkspaceApp({
         }
         // Updates may have been missed while the local server was offline.
         loadApplications();
+        loadOnboarding();
         if (selectedIdRef.current) loadDetail(selectedIdRef.current, true);
+        return;
+      }
+
+      if (event.type === 'onboarding:updated') {
+        loadOnboarding();
+        return;
+      }
+
+      if (event.type === 'companion:updated') {
+        void companion.refresh();
         return;
       }
 
@@ -118,23 +157,33 @@ function WorkspaceApp({
         loadDetail(event.applicationId, true);
       }
     },
-    [loadApplications, loadDetail]
+    [loadApplications, loadOnboarding, loadDetail, companion.refresh]
   );
 
   useSse(handleSseEvent, syncMode === 'sse', setSyncMode);
 
-  // Serverless polling fallback (Vercel): poll every 2.5s whenever any application is running
+  // Serverless polling fallback (Vercel): faster while running/drafting, slower while waiting_agent, paused when tab hidden
   const hasRunningApp = applications.some((a) => a.substatus === 'running');
+  const hasQueuedApp = applications.some((a) => a.substatus === 'waiting_agent');
+  const isOnboardingActive =
+    onboarding?.status === 'drafting' || onboarding?.status === 'waiting_agent';
   useEffect(() => {
-    if (syncMode !== 'poll' || !hasRunningApp) return;
+    if (syncMode !== 'poll' || (!hasRunningApp && !hasQueuedApp && !isOnboardingActive)) return;
+    const intervalMs = hasRunningApp || onboarding?.status === 'drafting' ? 2500 : 5000;
     const timer = window.setInterval(() => {
-      loadApplications();
-      if (selectedIdRef.current) {
-        loadDetail(selectedIdRef.current, true);
+      if (document.visibilityState === 'hidden') return;
+      if (hasRunningApp || hasQueuedApp) {
+        loadApplications();
+        if (selectedIdRef.current) {
+          loadDetail(selectedIdRef.current, true);
+        }
       }
-    }, 2500);
+      if (isOnboardingActive) {
+        loadOnboarding();
+      }
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [syncMode, hasRunningApp, loadApplications, loadDetail]);
+  }, [syncMode, hasRunningApp, hasQueuedApp, isOnboardingActive, onboarding?.status, loadApplications, loadOnboarding, loadDetail]);
 
   const handleSelectRow = (app: ApplicationRecord) => {
     if (selectedId !== app.id) {
@@ -211,82 +260,136 @@ function WorkspaceApp({
     }
   };
 
+  const showOnboardingWizard = onboarding !== null && onboarding.status !== 'ready';
+
   return (
     <div className="app-shell">
-      {/* Top Bar: ONLY title, Add Application, and Settings */}
-      <header className="topbar">
-        <div className="topbar-brand">
-          <span className="topbar-mark" aria-hidden="true" />
-          <h1 className="topbar-title">Job Hunting</h1>
-        </div>
-        <div className="topbar-actions">
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => setShowAddModal(true)}
-          >
-            <Plus size={15} strokeWidth={2.5} /> Add Application
-          </button>
-          <button
-            type="button"
-            className="btn-secondary" aria-label="Settings"
-            onClick={() => setShowSettings(true)}
-          >
-            <Settings size={16} /><span>Settings</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Main Split Workspace — table keeps scroll & row position when drawer opens */}
-      <main className="workspace-body">
-        <section className="table-pane">
-          <ApplicationsTable
-            key={filterVersion}
-            applications={applications}
-            selectedId={selectedId}
-            onSelect={handleSelectRow}
-            onOutcomeChange={(id, outcome) => handleUpdateStatus(id, outcome ? 'outcome' : 'ongoing', outcome)}
-            onOpenAdd={() => setShowAddModal(true)}
-            loading={loadingList}
-          />
-        </section>
-
-        {selectedId && (
-          <ApplicationDetailDrawer
-            detail={detail}
-            loading={loadingDetail}
-            activeTab={detailTab}
-            onTabChange={setDetailTab}
-            settings={settings}
-            discovery={discovery}
-            onClose={() => {
-              setSelectedId(null);
-              setDetail(null);
-            }}
-            onRefreshDetail={async () => {
-              await Promise.all([loadApplications(), loadDetail(selectedId, true)]);
-            }}
-            onRetry={handleRetry}
-            onUploadScreenshot={handleUploadRecoveryScreenshot}
-            onUpdateStatus={(stage, outcome) => handleUpdateStatus(selectedId, stage, outcome)}
-            onDelete={handleDeleteApplication}
-            onNotify={pushToast}
-          />
-        )}
-      </main>
-
-      {showAddModal && (
-        <AddApplicationModal
-          applications={applications}
-          onOpenExisting={app => {
-            setShowAddModal(false);
-            handleSelectRow(app);
-          }}
+      {showOnboardingWizard ? (
+        <OnboardingWizard
+          state={onboarding}
           settings={settings}
           discovery={discovery}
-          onClose={() => setShowAddModal(false)}
-          onSubmit={handleCreateApplication}
+          onStateChange={(next) => {
+            setOnboarding(next);
+            if (next.status === 'ready') {
+              void loadApplications();
+            }
+          }}
+          onOpenSettings={() => setShowSettings(true)}
+          onOpenCompanion={!localWorkspace ? () => setShowCompanionModal(true) : undefined}
+          onNotify={pushToast}
         />
+      ) : (
+        <>
+          {/* Top Bar: ONLY title, Add Application, and Settings */}
+          <header className="topbar">
+            <div className="topbar-brand">
+              <span className="topbar-mark" aria-hidden="true" />
+              <h1 className="topbar-title">Job Hunting</h1>
+            </div>
+            <div className="topbar-actions">
+              {!localWorkspace && (
+                <button
+                  type="button"
+                  className="companion-pill"
+                  onClick={() => setShowCompanionModal(true)}
+                  aria-label={
+                    companion.onlineDevices.length > 0
+                      ? `Laptop companion terhubung: ${companion.onlineDevices[0]!.device_name}`
+                      : 'Laptop companion offline — klik untuk hubungkan'
+                  }
+                >
+                  <span
+                    className={`companion-status-dot ${
+                      companion.onlineDevices.length > 0
+                        ? 'is-online'
+                        : hasQueuedApp
+                          ? 'is-stale'
+                          : 'is-offline'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <Laptop size={14} />
+                  <span className="companion-pill-label">
+                    {companion.onlineDevices.length > 0
+                      ? companion.onlineDevices.length > 1
+                        ? `${companion.onlineDevices[0]!.device_name} (+${companion.onlineDevices.length - 1})`
+                        : companion.onlineDevices[0]!.device_name
+                      : hasQueuedApp
+                        ? 'Menunggu laptop…'
+                        : 'Companion'}
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={() => setShowAddModal(true)}
+              >
+                <Plus size={15} strokeWidth={2.5} /> Add Application
+              </button>
+              <button
+                type="button"
+                className="btn-secondary" aria-label="Settings"
+                onClick={() => setShowSettings(true)}
+              >
+                <Settings size={16} /><span>Settings</span>
+              </button>
+            </div>
+          </header>
+
+          {/* Main Split Workspace — table keeps scroll & row position when drawer opens */}
+          <main className="workspace-body">
+            <section className="table-pane">
+              <ApplicationsTable
+                key={filterVersion}
+                applications={applications}
+                selectedId={selectedId}
+                onSelect={handleSelectRow}
+                onOutcomeChange={(id, outcome) => handleUpdateStatus(id, outcome ? 'outcome' : 'ongoing', outcome)}
+                onOpenAdd={() => setShowAddModal(true)}
+                loading={loadingList}
+              />
+            </section>
+
+            {selectedId && (
+              <ApplicationDetailDrawer
+                detail={detail}
+                loading={loadingDetail}
+                activeTab={detailTab}
+                onTabChange={setDetailTab}
+                settings={settings}
+                discovery={discovery}
+                onClose={() => {
+                  setSelectedId(null);
+                  setDetail(null);
+                }}
+                onRefreshDetail={async () => {
+                  await Promise.all([loadApplications(), loadDetail(selectedId, true)]);
+                }}
+                onRetry={handleRetry}
+                onUploadScreenshot={handleUploadRecoveryScreenshot}
+                onUpdateStatus={(stage, outcome) => handleUpdateStatus(selectedId, stage, outcome)}
+                onDelete={handleDeleteApplication}
+                onNotify={pushToast}
+              />
+            )}
+          </main>
+
+          {showAddModal && (
+            <AddApplicationModal
+              applications={applications}
+              onOpenExisting={app => {
+                setShowAddModal(false);
+                handleSelectRow(app);
+              }}
+              settings={settings}
+              discovery={discovery}
+              onClose={() => setShowAddModal(false)}
+              onSubmit={handleCreateApplication}
+            />
+          )}
+        </>
       )}
 
       {showSettings && (
@@ -298,6 +401,39 @@ function WorkspaceApp({
           onClose={() => setShowSettings(false)}
           onSettingsSaved={setSettings}
           onDiscoveryRefreshed={setDiscovery}
+          onOpenOnboarding={(nextState) => {
+            if (nextState) {
+              setOnboarding(nextState);
+            } else {
+              void loadOnboarding();
+            }
+          }}
+          companionDevices={!localWorkspace ? companion.devices : undefined}
+          companionLoading={!localWorkspace ? companion.loading : undefined}
+          onRefreshCompanion={!localWorkspace ? companion.refresh : undefined}
+          onRevokeCompanion={
+            !localWorkspace
+              ? async (id) => {
+                  await companion.revokeDevice(id);
+                  api.discoverAi(true).then(setDiscovery).catch(() => {});
+                }
+              : undefined
+          }
+          onOpenPairCode={!localWorkspace ? onOpenPairCode : undefined}
+          onNotify={pushToast}
+        />
+      )}
+      {showCompanionModal && (
+        <CompanionModal
+          devices={companion.devices}
+          loading={companion.loading}
+          onRefresh={companion.refresh}
+          onRevoke={async (id) => {
+            await companion.revokeDevice(id);
+            api.discoverAi(true).then(setDiscovery).catch(() => {});
+          }}
+          onOpenManualCode={(code) => onOpenPairCode(code)}
+          onClose={() => setShowCompanionModal(false)}
           onNotify={pushToast}
         />
       )}
@@ -309,6 +445,26 @@ function AuthControlledApp() {
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse | { localWorkspace: true } | null>(null);
   const [loading, setLoading] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [pairCode, setPairCode] = useState<string | null>(() => {
+    const parsed = parsePairRoute();
+    if (parsed.isPairPage && parsed.code) {
+      savePendingPairCode(parsed.code);
+      return parsed.code;
+    }
+    return readPendingPairCode();
+  });
+
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parsePairRoute();
+      if (parsed.isPairPage && parsed.code) {
+        savePendingPairCode(parsed.code);
+        setPairCode(parsed.code);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const refreshAuthStatus = useCallback(async () => {
     try {
@@ -349,6 +505,11 @@ function AuthControlledApp() {
       await refreshAuthStatus();
     }
   }, [refreshAuthStatus]);
+
+  const handleExitPair = useCallback(() => {
+    setPairCode(null);
+    clearPairUrl();
+  }, []);
 
   if (loading) {
     return (
@@ -402,21 +563,43 @@ function AuthControlledApp() {
     );
   }
 
-  if ('localWorkspace' in authStatus) return <WorkspaceApp username={null} />;
+  if ('localWorkspace' in authStatus) {
+    return (
+      <WorkspaceApp
+        username={null}
+        localWorkspace
+        onOpenPairCode={(code) => setPairCode(code)}
+      />
+    );
+  }
 
   if (!authStatus.authenticated) {
     return (
       <AuthGate
         status={authStatus}
+        bannerMessage={
+          pairCode
+            ? `Masuk untuk menyetujui koneksi Laptop Companion baru (kode: ${pairCode}).`
+            : null
+        }
         onAuthenticated={handleAuthenticated}
         onRefreshStatus={refreshAuthStatus}
       />
     );
   }
 
+  if (pairCode) {
+    return <PairApprovalView code={pairCode} onDone={handleExitPair} />;
+  }
+
   return (
     <WorkspaceApp
       username={authStatus.user?.username ?? null}
+      localWorkspace={false}
+      onOpenPairCode={(code) => {
+        savePendingPairCode(code);
+        setPairCode(code);
+      }}
       onLogout={handleLogout}
     />
   );

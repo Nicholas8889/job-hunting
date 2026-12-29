@@ -130,7 +130,7 @@ function normalizeForStrictJsonSchema(
   return obj;
 }
 
-function hydrateRecordStrings(value: unknown, recordStringPaths: string[][]): unknown {
+export function hydrateRecordStrings(value: unknown, recordStringPaths: string[][]): unknown {
   if (!value || typeof value !== 'object' || recordStringPaths.length === 0) {
     return value;
   }
@@ -166,7 +166,7 @@ function hydrateRecordStrings(value: unknown, recordStringPaths: string[][]): un
   return cloned;
 }
 
-function createStrictCliSchema(
+export function createStrictCliSchema(
   zodSchema: z.ZodTypeAny,
   name: string
 ): { schema: Record<string, unknown>; recordStringPaths: string[][] } {
@@ -471,6 +471,116 @@ function defaultMockPayload(
   prompt: string,
   schemaName: string
 ): Record<string, unknown> {
+  if (schemaName === 'MasterSynthesisResult') {
+    return {
+      master_cv: {
+        name: 'Candidate Name',
+        location: 'Jakarta, Indonesia',
+        email: 'candidate@example.com',
+        phone: '+62 812-0000-0000',
+        website: 'https://example.com',
+        social_networks: [{ network: 'LinkedIn', username: 'candidate-profile' }],
+        language: 'en',
+        summary: [
+          'Structured analyst and product builder synthesizing verified experience from uploaded onboarding sources.',
+        ],
+        education: [
+          {
+            institution: 'Example University',
+            area: 'Information Systems',
+            date: '2022 - 2026',
+            highlights: ['**GPA:** 3.80 / 4.00'],
+          },
+        ],
+        experience: [
+          {
+            company: 'Example Tech Corp',
+            position: 'Business Analyst Intern',
+            start_date: '2025-06',
+            end_date: '2025-12',
+            highlights: [
+              'Gathered stakeholder requirements and documented functional specifications for internal workflow tools.',
+            ],
+          },
+        ],
+        projects: [
+          {
+            name: '[Portfolio Project](https://example.com/project) - Workflow Tracker *(SQL, Figma)*',
+            date: '2025',
+            highlights: [
+              'Designed end-to-end user flows and acceptance criteria validated in UAT.',
+            ],
+          },
+        ],
+        leadership: [],
+        skills: [
+          { label: 'Analysis & Tools', details: 'Requirements Gathering, BPMN, SQL, Figma, UAT' },
+        ],
+        pdf_title: 'Candidate Name - CV',
+      },
+      master_fact_bank: [
+        '# Verified Master Fact Bank',
+        '',
+        '## Identity',
+        '- Name: Candidate Name',
+        '- Location: Jakarta, Indonesia',
+        '',
+        '## Experience',
+        '- Business Analyst Intern at Example Tech Corp (2025-06 to 2025-12)',
+        '- Documented functional specifications and supported UAT validation.',
+        '',
+        '## Education',
+        '- Example University, Information Systems (2022 - 2026), GPA 3.80 / 4.00',
+      ].join('\n'),
+      master_portfolio: {
+        meta: {
+          title: 'Candidate Portfolio',
+          edition: 'MASTER PORTFOLIO · 2026',
+          roleSummary: 'Business Analyst Candidate',
+        },
+        slideOrder: ['cover', 'profile', 'experience_1', 'project_1', 'skills', 'closing'],
+        slides: {
+          cover: {
+            kicker: 'PORTFOLIO · 2026',
+            title: 'Candidate Name',
+            tagline: 'Turning complex workflows into clear specifications and working systems.',
+          },
+          profile: {
+            headline: 'Profile',
+            about: 'Structured analyst grounded in verified project and internship outcomes.',
+          },
+          experience_1: {
+            headline: 'Example Tech Corp',
+            role: 'Business Analyst Intern (2025-06 – 2025-12)',
+            highlights: ['Documented functional specifications for internal workflow tools.'],
+          },
+          project_1: {
+            headline: 'Workflow Tracker',
+            summary: 'End-to-end user flows and acceptance criteria validated in UAT.',
+          },
+          skills: {
+            headline: 'Skills & Tools',
+            groups: [{ label: 'Analysis & Tools', details: 'Requirements Gathering, BPMN, SQL, Figma, UAT' }],
+          },
+          closing: {
+            headline: 'Thank You',
+            note: 'Contact: candidate@example.com',
+          },
+        },
+      },
+      conflicts: [
+        {
+          field: 'experience[0].end_date',
+          sources: ['CV PDF', 'LinkedIn'],
+          detail: 'Tanggal akhir magang berbeda antar sumber (Des 2025 vs masih berlangsung). Mohon konfirmasi.',
+        },
+      ],
+      missing_info: [
+        'Tautan GitHub atau website portofolio belum tercantum di sumber yang diunggah.',
+      ],
+    };
+  }
+
   if (schemaName === 'CompanyResearch') {
     return {
       company_name: 'Sample Corp',

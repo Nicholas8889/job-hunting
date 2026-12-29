@@ -1,4 +1,6 @@
 import type {
+  AgentDevicePublic,
+  AgentPairInspectResponse,
   AiDiscoveryResult,
   AiStageConfig,
   AppSettings,
@@ -7,13 +9,19 @@ import type {
   ApplicationRecord,
   AuthResponse,
   AuthStatusResponse,
+  ChatGptImportResult,
   DocType,
   DocumentVersionRecord,
   FeedbackItemRecord,
   FollowUpDraftRecord,
   FullPortfolioData,
+  MasterBundle,
   MasterDocuments,
+  MasterOnboardingState,
+  OnboardingSource,
+  OnboardingSourceType,
   TailoredCv,
+  UpdateOnboardingDraft,
 } from '@shared/types';
 
 export class ApiError extends Error {
@@ -346,5 +354,167 @@ export const api = {
 
   async discoverAi(refresh = false): Promise<AiDiscoveryResult> {
     return request<AiDiscoveryResult>(`/api/ai/discovery${refresh ? '?refresh=1' : ''}`);
+  },
+
+  // Master Onboarding
+  async getOnboarding(): Promise<MasterOnboardingState> {
+    return request<MasterOnboardingState>('/api/onboarding');
+  },
+
+  async addOnboardingFileSource(input: {
+    source_type: OnboardingSourceType;
+    file: File;
+    label?: string;
+  }): Promise<{ source: OnboardingSource; state: MasterOnboardingState }> {
+    const form = new FormData();
+    form.append('source_type', input.source_type);
+    if (input.label) form.append('label', input.label);
+    form.append('file', input.file);
+    return request<{ source: OnboardingSource; state: MasterOnboardingState }>(
+      '/api/onboarding/sources',
+      {
+        method: 'POST',
+        body: form,
+      }
+    );
+  },
+
+  async addOnboardingTextSource(input: {
+    source_type: OnboardingSourceType;
+    input_kind: 'url' | 'text';
+    label?: string;
+    text?: string;
+    url?: string;
+  }): Promise<{ source: OnboardingSource; state: MasterOnboardingState }> {
+    return request<{ source: OnboardingSource; state: MasterOnboardingState }>(
+      '/api/onboarding/sources',
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      }
+    );
+  },
+
+  async deleteOnboardingSource(sourceId: string): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>(
+      `/api/onboarding/sources/${encodeURIComponent(sourceId)}`,
+      {
+        method: 'DELETE',
+      }
+    );
+  },
+
+  async generateOnboardingDraft(
+    ai_override?: AiStageConfig
+  ): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>('/api/onboarding/generate', {
+      method: 'POST',
+      body: JSON.stringify(ai_override ? { ai_override } : {}),
+    });
+  },
+
+  async getOnboardingChatGptPrompt(
+    source: 'draft' | 'master'
+  ): Promise<{ prompt: string; filename: string }> {
+    return request<{ prompt: string; filename: string }>(
+      `/api/onboarding/export?format=prompt&source=${encodeURIComponent(source)}`
+    );
+  },
+
+  getOnboardingExportJsonUrl(source: 'draft' | 'master'): string {
+    return `/api/onboarding/export?format=json&source=${encodeURIComponent(source)}`;
+  },
+
+  async importOnboardingBundle(payload: {
+    raw_text: string;
+    apply?: boolean;
+    target?: 'draft' | 'master';
+  }): Promise<ChatGptImportResult> {
+    try {
+      return await request<ChatGptImportResult>('/api/onboarding/import', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.data &&
+        typeof err.data === 'object' &&
+        'valid' in err.data &&
+        'errors' in err.data
+      ) {
+        return err.data as ChatGptImportResult;
+      }
+      throw err;
+    }
+  },
+
+  async saveOnboardingDraft(
+    payload: UpdateOnboardingDraft
+  ): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>('/api/onboarding/draft', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  async finalizeOnboarding(bundle?: MasterBundle): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>('/api/onboarding/finalize', {
+      method: 'POST',
+      body: JSON.stringify(bundle ? { bundle } : {}),
+    });
+  },
+
+  async reopenOnboarding(): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>('/api/onboarding/reopen', {
+      method: 'POST',
+    });
+  },
+
+  async skipOnboarding(): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>('/api/onboarding/skip', {
+      method: 'POST',
+    });
+  },
+
+  async cancelOnboardingJob(): Promise<{ state: MasterOnboardingState }> {
+    return request<{ state: MasterOnboardingState }>('/api/onboarding/cancel', {
+      method: 'POST',
+    });
+  },
+
+  async cancelApplicationJob(id: string): Promise<{ application: ApplicationRecord | null }> {
+    return request<{ application: ApplicationRecord | null }>(
+      `/api/applications/${encodeURIComponent(id)}/cancel`,
+      { method: 'POST' }
+    );
+  },
+
+  // Go Companion Bridge (/api/agent/*)
+  async listAgentDevices(): Promise<AgentDevicePublic[]> {
+    const res = await request<{ devices: AgentDevicePublic[] }>('/api/agent/devices');
+    return res.devices;
+  },
+
+  async inspectPairCode(code: string): Promise<AgentPairInspectResponse> {
+    return request<AgentPairInspectResponse>(
+      `/api/agent/pair/inspect?code=${encodeURIComponent(code)}`
+    );
+  },
+
+  async approvePairCode(
+    user_code: string,
+    decision: 'approve' | 'deny'
+  ): Promise<{ ok: true; status: 'approved' | 'denied'; device_name: string; os: string }> {
+    return request('/api/agent/pair/approve', {
+      method: 'POST',
+      body: JSON.stringify({ user_code, decision }),
+    });
+  },
+
+  async revokeAgentDevice(deviceId: string): Promise<{ ok: true; device: AgentDevicePublic }> {
+    return request(`/api/agent/devices/${encodeURIComponent(deviceId)}/revoke`, {
+      method: 'POST',
+    });
   },
 };

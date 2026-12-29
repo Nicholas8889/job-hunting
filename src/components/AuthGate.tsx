@@ -5,6 +5,7 @@ import { ApiError, api } from '../lib/api';
 
 interface AuthGateProps {
   status: AuthStatusResponse;
+  bannerMessage?: string | null;
   onAuthenticated: (res: AuthResponse) => void;
   onRefreshStatus: () => Promise<void>;
 }
@@ -26,7 +27,7 @@ function computeRemainingSeconds(rateLimit: AuthRateLimitState): number {
   return Math.max(0, rateLimit.retry_after_seconds || 0);
 }
 
-export function AuthGate({ status, onAuthenticated, onRefreshStatus }: AuthGateProps) {
+export function AuthGate({ status, bannerMessage, onAuthenticated, onRefreshStatus }: AuthGateProps) {
   const isSetup = !status.initialized;
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -200,6 +201,11 @@ export function AuthGate({ status, onAuthenticated, onRefreshStatus }: AuthGateP
               : 'Masukkan username atau email dan password untuk membuka workspace lamaran Anda.'}
           </p>
         </div>
+        {bannerMessage && (
+          <div className="banner banner-info" style={{ margin: '14px 24px 0', fontSize: 12.5 }}>
+            {bannerMessage}
+          </div>
+        )}
 
         <form
           onSubmit={handleSubmit}

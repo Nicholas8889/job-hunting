@@ -19,6 +19,7 @@ export const ApplicationSubstatusSchema = z.enum([
   'idle',
   'running',
   'waiting',
+  'waiting_agent',
   'error',
 ]);
 
@@ -26,6 +27,8 @@ export const ErrorCodeSchema = z.enum([
   'login_wall',
   'unreadable',
   'model_unavailable',
+  'agent_offline',
+  'agent_timeout',
   'generic',
 ]);
 
@@ -54,6 +57,7 @@ export const AiStageSchema = z.enum([
   'apply_revision',
   'contact_research',
   'followup_drafts',
+  'master_synthesis',
 ]);
 
 export const ScheduledEmailStatusSchema = z.enum([
@@ -187,7 +191,7 @@ export const SlideKeySchema = z.enum([
 // Uses record(unknown) for flexible nested slide overrides while guaranteeing top-level contract
 export const PortfolioOverridesSchema = z.object({
   meta: z.record(z.unknown()).optional(),
-  slideOrder: z.array(SlideKeySchema).min(1).optional(),
+  slideOrder: z.array(z.string()).min(1).optional(),
   slides: z.record(z.record(z.unknown())).optional(),
 });
 
@@ -275,6 +279,7 @@ export const AiStageConfigSchema = z.object({
 export const AiStageConfigMapSchema = z.object({
   extract_research: AiStageConfigSchema,
   write_docs: AiStageConfigSchema,
+  master_synthesis: AiStageConfigSchema.optional(),
   iterate: AiStageConfigSchema,
   apply_revision: AiStageConfigSchema,
   contact_research: AiStageConfigSchema,
@@ -377,6 +382,203 @@ export const UpdateMasterDocumentsSchema = z.object({
 export const TestSmtpRequestSchema = SmtpSettingsSchema.partial().optional();
 
 /* --------------------------------------------------------------------------
+ * Master Onboarding Schemas
+ * -------------------------------------------------------------------------- */
+
+export const OnboardingStatusSchema = z.enum([
+  'not_started',
+  'drafting',
+  'reviewing',
+  'waiting_agent',
+  'ready',
+]);
+
+export const OnboardingSourceTypeSchema = z.enum([
+  'cv',
+  'portfolio',
+  'linkedin',
+  'other',
+]);
+
+export const OnboardingInputKindSchema = z.enum([
+  'file',
+  'url',
+  'text',
+  'image',
+]);
+
+export const OnboardingSourceSchema = z.object({
+  id: z.string(),
+  source_type: OnboardingSourceTypeSchema,
+  input_kind: OnboardingInputKindSchema,
+  label: z.string(),
+  raw_text: z.string().default(''),
+  image_path: z.string().nullable().optional(),
+  file_path: z.string().nullable().optional(),
+  source_url: z.string().nullable().optional(),
+  parsed_ok: z.boolean(),
+  warning: z.string().nullable().optional(),
+  created_at: z.string(),
+});
+
+export const MasterConflictSchema = z.object({
+  field: z.string(),
+  sources: z.array(z.string()).default([]),
+  detail: z.string(),
+});
+
+export const MasterSynthesisResultSchema = z.object({
+  master_cv: TailoredCvSchema,
+  master_fact_bank: z.string(),
+  master_portfolio: FullPortfolioDataSchema,
+  conflicts: z.array(MasterConflictSchema).default([]),
+  missing_info: z.array(z.string()).default([]),
+});
+
+export const MasterBundleSchema = z.object({
+  schema_version: z.literal(1).default(1),
+  master_cv: TailoredCvSchema,
+  master_fact_bank: z.string().default(''),
+  master_portfolio: FullPortfolioDataSchema,
+});
+
+export const MasterOnboardingStateSchema = z.object({
+  status: OnboardingStatusSchema,
+  sources: z.array(OnboardingSourceSchema).default([]),
+  draft: MasterSynthesisResultSchema.nullable().default(null),
+  error_message: z.string().nullable().default(null),
+  activity_text: z.string().nullable().default(null),
+  active_job_id: z.string().nullable().optional(),
+  active_device_id: z.string().nullable().optional(),
+  active_device_name: z.string().nullable().optional(),
+  queued_at: z.string().nullable().optional(),
+  updated_at: z.string(),
+  finalized_at: z.string().nullable().default(null),
+});
+
+export const ImportOnboardingRequestSchema = z.object({
+  raw_text: z.string().min(1),
+  apply: z.boolean().optional().default(false),
+});
+
+export const UpdateOnboardingDraftSchema = z.object({
+  master_cv: TailoredCvSchema,
+  master_fact_bank: z.string().default(''),
+  master_portfolio: FullPortfolioDataSchema,
+  conflicts: z.array(MasterConflictSchema).optional(),
+  missing_info: z.array(z.string()).optional(),
+});
+
+export const AddOnboardingTextSourceSchema = z.object({
+  source_type: OnboardingSourceTypeSchema,
+  input_kind: z.enum(['url', 'text']),
+  label: z.string().optional(),
+  text: z.string().optional(),
+  url: z.string().optional(),
+});
+
+/* --------------------------------------------------------------------------
+ * Local Go Companion Bridge (/api/agent/*) Schemas
+ * -------------------------------------------------------------------------- */
+
+export const AgentOsSchema = z.enum(['windows', 'macos', 'linux']);
+
+export const AgentModelInfoSchema = z.object({
+  id: z.string().min(1).max(120),
+  label: z.string().min(1).max(160),
+  is_default: z.boolean().optional().default(false),
+});
+
+export const AgentCliCapabilitySchema = z.object({
+  id: z.enum(['codex', 'agy']),
+  installed: z.boolean(),
+  version: z.string().nullable().optional().default(null),
+  models: z.array(AgentModelInfoSchema).default([]),
+  error: z.string().nullable().optional().default(null),
+});
+
+export const AgentDeviceCapabilitiesSchema = z.object({
+  clis: z.array(AgentCliCapabilitySchema).default([]),
+  chrome_available: z.boolean().optional().default(false),
+});
+
+export const AgentPairInitRequestSchema = z.object({
+  device_name: z.string().trim().min(1).max(80),
+  os: AgentOsSchema,
+  arch: z.string().trim().min(1).max(32),
+  bridge_version: z.string().trim().min(1).max(40),
+  clis_preview: z.array(z.enum(['codex', 'agy', 'chrome'])).max(5).optional().default([]),
+});
+
+export const AgentPairApproveRequestSchema = z.object({
+  user_code: z.string().trim().min(4).max(16),
+  decision: z.enum(['approve', 'deny']),
+});
+
+export const AgentPairPollRequestSchema = z.object({
+  device_code: z.string().trim().min(16).max(200),
+});
+
+export const AgentJobStageSchema = z.enum([
+  'extract',
+  'research',
+  'write_docs',
+  'motivation_letter',
+  'iterate',
+  'apply_revision',
+  'contact_research',
+  'followup_drafts',
+  'master_synthesis',
+]);
+
+export const AgentJobStatusSchema = z.enum([
+  'queued',
+  'claimed',
+  'running',
+  'succeeded',
+  'failed',
+  'cancelled',
+]);
+
+export const AgentJobAssetSchema = z.object({
+  asset_id: z.string(),
+  kind: z.enum(['image', 'file']),
+  filename: z.string(),
+  mime_type: z.string(),
+  storage_key: z.string(),
+  sha256: z.string(),
+  size_bytes: z.number().int().nonnegative(),
+});
+
+export const AgentJobsNextRequestSchema = z.object({
+  capabilities: AgentDeviceCapabilitiesSchema.optional(),
+  capabilities_hash: z.string().max(128).optional(),
+  active_job: z
+    .object({
+      id: z.string().min(1),
+      claim_token: z.string().min(1),
+    })
+    .optional(),
+  bridge_version: z.string().max(40).optional(),
+});
+
+export const AgentJobLogRequestSchema = z.object({
+  claim_token: z.string().min(1),
+  seq: z.number().int().nonnegative(),
+  progress_text: z.string().max(240),
+  message: z.string().max(1000).optional(),
+});
+
+export const AgentJobResultRequestSchema = z.object({
+  claim_token: z.string().min(1),
+  status: z.enum(['succeeded', 'failed', 'cancelled']),
+  result_inline: z.record(z.unknown()).nullable().optional(),
+  result_storage_key: z.string().max(500).nullable().optional(),
+  error_code: ErrorCodeSchema.nullable().optional(),
+  error_message: z.string().max(2000).nullable().optional(),
+});
+
+/* --------------------------------------------------------------------------
  * Auth Request Schemas
  * -------------------------------------------------------------------------- */
 
@@ -397,6 +599,7 @@ export const AuthLoginRequestSchema = z.object({
 export const DEFAULT_AI_STAGES: z.infer<typeof AiStageConfigMapSchema> = {
   extract_research: { cli: 'codex', model: 'GPT-6.3 Astra' },
   write_docs: { cli: 'codex', model: 'GPT-6.3 Astra' },
+  master_synthesis: { cli: 'codex', model: 'GPT-6.3 Astra' },
   iterate: { cli: 'agy', model: 'Gemini Neon' },
   apply_revision: { cli: 'codex', model: 'GPT-6.3 Astra' },
   contact_research: { cli: 'agy', model: 'Gemini Helium' },
@@ -406,6 +609,7 @@ export const DEFAULT_AI_STAGES: z.infer<typeof AiStageConfigMapSchema> = {
 export const DEFAULT_VERCEL_AI_STAGES: z.infer<typeof AiStageConfigMapSchema> = {
   extract_research: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },
   write_docs: { cli: 'vercel-gateway', model: 'openai/gpt-4.1' },
+  master_synthesis: { cli: 'vercel-gateway', model: 'openai/gpt-4.1' },
   iterate: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },
   apply_revision: { cli: 'vercel-gateway', model: 'openai/gpt-4.1' },
   contact_research: { cli: 'vercel-gateway', model: 'google/gemini-2.5-flash' },

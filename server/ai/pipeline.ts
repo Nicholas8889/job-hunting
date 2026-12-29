@@ -46,7 +46,7 @@ function getStageConfig(
   if (aiOverride && aiOverride.cli && aiOverride.model) {
     return aiOverride;
   }
-  return ctx.settings.ai_stages[stage];
+  return ctx.settings.ai_stages[stage] ?? ctx.settings.ai_stages.write_docs;
 }
 
 function classifyError(err: unknown): { code: ErrorCode; message: string } {

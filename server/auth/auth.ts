@@ -174,11 +174,12 @@ export class AuthService {
     return users.length > 0;
   }
 
-  async getRateLimitState(): Promise<AuthRateLimitState> {
+  async getRateLimitState(overrideKey?: string): Promise<AuthRateLimitState> {
+    const key = overrideKey || this.rateLimitKey;
     const nowMs = this.nowFn();
     const existing = await this.store.getDoc<StoredRateLimitDoc>(
       COLLECTIONS.loginRateLimits,
-      this.rateLimitKey
+      key
     );
 
     if (!existing) {
@@ -347,7 +348,7 @@ export class AuthService {
   }
 
   async verifySession(rawToken: string | null | undefined): Promise<AuthUser | null> {
-    if (!rawToken) return null;
+    if (!rawToken || rawToken.startsWith('jhb_')) return null;
     const hashedId = hashSessionToken(rawToken);
     const session = await this.store.getDoc<StoredSessionDoc>(COLLECTIONS.sessions, hashedId);
     if (!session) return null;

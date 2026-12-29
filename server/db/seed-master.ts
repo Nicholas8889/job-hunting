@@ -8,11 +8,19 @@ import {
   DEFAULT_VERCEL_AI_STAGES,
   DEFAULT_WRITING_STYLE,
   FullPortfolioDataSchema,
+  MasterOnboardingStateSchema,
   TailoredCvSchema,
 } from '../../shared/schemas.js';
-import type { AppSettings, FullPortfolioData, TailoredCv } from '../../shared/types.js';
+import type {
+  AppSettings,
+  FullPortfolioData,
+  MasterOnboardingState,
+  TailoredCv,
+} from '../../shared/types.js';
 import { WORKSPACE_ROOT } from './database.js';
 import { COLLECTIONS, type DocumentStore } from './store.js';
+
+export const MASTER_ONBOARDING_DOC_ID = 'master_onboarding';
 
 export const MASTER_DIR = path.join(WORKSPACE_ROOT, '00_master');
 export const MASTER_CV_YAML_PATH = path.join(MASTER_DIR, 'master_cv.yaml');
@@ -134,7 +142,7 @@ export function loadMasterCvFromDisk(yamlPath: string = MASTER_CV_YAML_PATH): Ta
       label: s.label ?? '',
       details: s.details ?? '',
     })),
-    pdf_title: parsed?.settings?.pdf_title ?? 'Nicholas Yuwito - CV',
+    pdf_title: parsed?.settings?.pdf_title ?? (cv.name ? `${cv.name} - CV` : 'Master CV'),
   });
 }
 
@@ -168,6 +176,7 @@ export function loadMasterPortfolioFromDisk(jsPath: string = MASTER_PORTFOLIO_JS
 }
 
 export function getDefaultSettings(): AppSettings {
+  const baseStages = process.env.VERCEL ? DEFAULT_VERCEL_AI_STAGES : DEFAULT_AI_STAGES;
   return {
     writing_style: DEFAULT_WRITING_STYLE,
     contact_preferences: DEFAULT_CONTACT_PREFERENCES,
@@ -179,13 +188,64 @@ export function getDefaultSettings(): AppSettings {
       app_password: '',
       from_name: 'Nicholas Yuwito',
     },
-    ai_stages: process.env.VERCEL ? { ...DEFAULT_VERCEL_AI_STAGES } : { ...DEFAULT_AI_STAGES },
+    ai_stages: {
+      ...baseStages,
+      master_synthesis: baseStages.master_synthesis ?? baseStages.write_docs,
+    },
     ai_api_keys: {
       vercel_gateway_key: '',
       gemini_api_key: '',
       openai_api_key: '',
     },
   };
+}
+
+export function isPopulatedMasterCv(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const cv = value as Partial<TailoredCv>;
+  return (
+    (Array.isArray(cv.experience) && cv.experience.length > 0) ||
+    (Array.isArray(cv.projects) && cv.projects.length > 0) ||
+    (Array.isArray(cv.education) && cv.education.length > 0)
+  );
+}
+
+/**
+ * Computes migration-safe default onboarding state when `master_onboarding` doc is missing.
+ * Existing users (disk `00_master/master_cv.yaml`, populated stored `master_cv`, or >=1 application)
+ * start as `'ready'`; brand-new instances start as `'not_started'`.
+ */
+export async function buildDefaultOnboardingState(
+  store: DocumentStore,
+  options?: {
+    cvYamlPath?: string;
+    existingCvDoc?: { value?: unknown } | null;
+  }
+): Promise<MasterOnboardingState> {
+  const now = new Date().toISOString();
+  const yamlPath = options?.cvYamlPath ?? MASTER_CV_YAML_PATH;
+  const hasDiskMaster = fs.existsSync(yamlPath);
+
+  const cvDoc =
+    options && 'existingCvDoc' in options
+      ? options.existingCvDoc
+      : await store.getDoc<{ value?: unknown }>(COLLECTIONS.masterDocuments, 'master_cv');
+  const hasStoredMaster = isPopulatedMasterCv(cvDoc?.value);
+
+  const apps = await store.listCollection(COLLECTIONS.applications);
+  const hasApplications = apps.length >= 1;
+
+  const isExistingUser = hasDiskMaster || hasStoredMaster || hasApplications;
+
+  return MasterOnboardingStateSchema.parse({
+    status: isExistingUser ? 'ready' : 'not_started',
+    sources: [],
+    draft: null,
+    error_message: null,
+    activity_text: null,
+    updated_at: now,
+    finalized_at: isExistingUser ? now : null,
+  });
 }
 
 /**
@@ -202,7 +262,10 @@ export async function seedDefaultsIfNeeded(
 ): Promise<void> {
   const now = new Date().toISOString();
 
-  const existingCv = await store.getDoc(COLLECTIONS.masterDocuments, 'master_cv');
+  const existingCv = await store.getDoc<{ value?: unknown }>(
+    COLLECTIONS.masterDocuments,
+    'master_cv'
+  );
   if (!existingCv) {
     const cv = loadMasterCvFromDisk(options?.cvYamlPath);
     await store.setDoc(COLLECTIONS.masterDocuments, 'master_cv', {
@@ -226,6 +289,21 @@ export async function seedDefaultsIfNeeded(
     await store.setDoc(COLLECTIONS.masterDocuments, 'master_portfolio', {
       value: portfolio,
       updated_at: now,
+    });
+  }
+
+  const existingOnboarding = await store.getDoc(
+    COLLECTIONS.masterDocuments,
+    MASTER_ONBOARDING_DOC_ID
+  );
+  if (!existingOnboarding) {
+    const onboardingState = await buildDefaultOnboardingState(store, {
+      cvYamlPath: options?.cvYamlPath,
+      existingCvDoc: existingCv,
+    });
+    await store.setDoc(COLLECTIONS.masterDocuments, MASTER_ONBOARDING_DOC_ID, {
+      value: onboardingState,
+      updated_at: onboardingState.updated_at,
     });
   }
 

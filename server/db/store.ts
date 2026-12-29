@@ -16,6 +16,9 @@ export const COLLECTIONS = {
   followUpDrafts: 'follow_up_drafts',
   scheduledEmails: 'scheduled_emails',
   activityLogs: 'activity_logs',
+  agentPairCodes: 'agent_pair_codes',
+  agentDevices: 'agent_devices',
+  agentJobs: 'agent_jobs',
 } as const;
 
 export type CollectionName = (typeof COLLECTIONS)[keyof typeof COLLECTIONS] | string;
@@ -23,6 +26,31 @@ export type CollectionName = (typeof COLLECTIONS)[keyof typeof COLLECTIONS] | st
 export interface StoreDocument<T = Record<string, unknown>> {
   id: string;
   data: T;
+}
+
+export type QueryOp = '==' | '!=' | '<' | '<=' | '>' | '>=' | 'in';
+
+export interface QueryFilter {
+  field: string;
+  op: QueryOp;
+  value: unknown;
+}
+
+export interface QueryOptions {
+  filters?: QueryFilter[];
+  orderBy?: { field: string; direction?: 'asc' | 'desc' };
+  limit?: number;
+}
+
+export interface TransactionContext {
+  getDoc<T = Record<string, unknown>>(collection: CollectionName, id: string): Promise<T | null>;
+  setDoc<T = Record<string, unknown>>(collection: CollectionName, id: string, data: T): Promise<void>;
+  updateDoc<T = Record<string, unknown>>(
+    collection: CollectionName,
+    id: string,
+    patch: Partial<T>
+  ): Promise<void>;
+  deleteDoc(collection: CollectionName, id: string): Promise<void>;
 }
 
 /**
@@ -40,6 +68,11 @@ export interface DocumentStore {
   ): Promise<void>;
   deleteDoc(collection: CollectionName, id: string): Promise<boolean>;
   listCollection<T = Record<string, unknown>>(collection: CollectionName): Promise<StoreDocument<T>[]>;
+  queryCollection?<T = Record<string, unknown>>(
+    collection: CollectionName,
+    options: QueryOptions
+  ): Promise<StoreDocument<T>[]>;
+  runTransaction?<T>(fn: (tx: TransactionContext) => Promise<T>): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -235,5 +268,79 @@ export class LocalNoSqlStore implements DocumentStore {
   async close(): Promise<void> {
     // Wait for any in-flight atomic writes to drain cleanly
     await Promise.allSettled(Array.from(this.writeLocks.values()));
+  }
+
+  private matchFilter(data: Record<string, unknown>, filter: QueryFilter): boolean {
+    const val = data[filter.field];
+    switch (filter.op) {
+      case '==':
+        return val === filter.value;
+      case '!=':
+        return val !== filter.value;
+      case '<':
+        return typeof val === 'string' && typeof filter.value === 'string'
+          ? val < filter.value
+          : Number(val) < Number(filter.value);
+      case '<=':
+        return typeof val === 'string' && typeof filter.value === 'string'
+          ? val <= filter.value
+          : Number(val) <= Number(filter.value);
+      case '>':
+        return typeof val === 'string' && typeof filter.value === 'string'
+          ? val > filter.value
+          : Number(val) > Number(filter.value);
+      case '>=':
+        return typeof val === 'string' && typeof filter.value === 'string'
+          ? val >= filter.value
+          : Number(val) >= Number(filter.value);
+      case 'in':
+        return Array.isArray(filter.value) && filter.value.includes(val);
+      default:
+        return false;
+    }
+  }
+
+  async queryCollection<T = Record<string, unknown>>(
+    collection: CollectionName,
+    options: QueryOptions
+  ): Promise<StoreDocument<T>[]> {
+    let docs = await this.listCollection<T>(collection);
+    if (options.filters && options.filters.length > 0) {
+      docs = docs.filter((doc) =>
+        options.filters!.every((f) => this.matchFilter(doc.data as Record<string, unknown>, f))
+      );
+    }
+    if (options.orderBy) {
+      const { field, direction = 'asc' } = options.orderBy;
+      const mult = direction === 'desc' ? -1 : 1;
+      docs.sort((a, b) => {
+        const av = (a.data as Record<string, unknown>)[field];
+        const bv = (b.data as Record<string, unknown>)[field];
+        if (av === bv) return 0;
+        if (av === undefined || av === null) return 1;
+        if (bv === undefined || bv === null) return -1;
+        if (typeof av === 'string' && typeof bv === 'string') return av.localeCompare(bv) * mult;
+        return (Number(av) - Number(bv)) * mult;
+      });
+    }
+    if (options.limit && options.limit > 0) {
+      docs = docs.slice(0, options.limit);
+    }
+    return docs;
+  }
+
+  async runTransaction<T>(fn: (tx: TransactionContext) => Promise<T>): Promise<T> {
+    return this.withLock('__tx__', async () => {
+      const self = this;
+      const tx: TransactionContext = {
+        getDoc: (col, id) => self.getDoc(col, id),
+        setDoc: (col, id, data) => self.setDoc(col, id, data),
+        updateDoc: (col, id, patch) => self.updateDoc(col, id, patch),
+        deleteDoc: async (col, id) => {
+          await self.deleteDoc(col, id);
+        },
+      };
+      return fn(tx);
+    });
   }
 }

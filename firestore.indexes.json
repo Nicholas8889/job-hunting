@@ -1,4 +1,82 @@
 {
-  "indexes": [],
+  "indexes": [
+    {
+      "collectionGroup": "jh_agent_jobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_agent_jobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "lease_expires_at", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_agent_jobs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "application_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_agent_devices",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "last_seen_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_agent_devices",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "token_hash", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_agent_pair_codes",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_code_hash", "order": "ASCENDING" },
+        { "fieldPath": "status", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_document_versions",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "application_id", "order": "ASCENDING" },
+        { "fieldPath": "doc_type", "order": "ASCENDING" },
+        { "fieldPath": "version_num", "order": "ASCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_activity_logs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "application_id", "order": "ASCENDING" },
+        { "fieldPath": "timestamp", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "jh_iterate_runs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "application_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    }
+  ],
   "fieldOverrides": []
 }
