@@ -31,7 +31,12 @@ import type {
 } from '../../shared/types.js';
 import { createStrictCliSchema, hydrateRecordStrings } from '../ai/runner.js';
 import { COLLECTIONS, type DocumentStore, type StoreDocument } from '../db/store.js';
-import { getBlobSignedReadUrl } from '../storage/blob-store.js';
+import {
+  getBlobSignedReadUrl,
+  getBlobWithMeta,
+  resolveBlobDriver,
+  type BlobWithMeta,
+} from '../storage/blob-store.js';
 
 export const PAIR_CODE_TTL_MS = 10 * 60_000;
 export const PAIR_POLL_INTERVAL_SEC = 3;
@@ -796,10 +801,14 @@ export class AgentQueueService {
 
       if (!claimed) continue;
 
+      const blobDriver = resolveBlobDriver();
       const signedAssets = await Promise.all(
         claimed.payload.assets.map(async (asset) => ({
           ...asset,
-          download_url: await getBlobSignedReadUrl(asset.storage_key, 5 * 60_000),
+          download_url:
+            blobDriver === 'gdrive'
+              ? `${this.getPublicAppUrl()}/api/agent/jobs/${encodeURIComponent(claimed.id)}/asset?key=${encodeURIComponent(asset.storage_key)}`
+              : await getBlobSignedReadUrl(asset.storage_key, 5 * 60_000),
         }))
       );
 
@@ -1013,5 +1022,37 @@ export class AgentQueueService {
       cancelled++;
     }
     return cancelled;
+  }
+
+  async getJobAsset(params: {
+    device: AgentDeviceDoc;
+    jobId: string;
+    claimToken: string;
+    storageKey: string;
+  }): Promise<BlobWithMeta | null> {
+    if (params.device.status !== 'active') {
+      throw new AgentQueueError(403, 'Perangkat telah dicabut atau tidak aktif.');
+    }
+    const job = await this.store.getDoc<AgentJobDoc>(COLLECTIONS.agentJobs, params.jobId);
+    if (!job) {
+      throw new AgentQueueError(404, 'Job tidak ditemukan.');
+    }
+    if (job.claimed_by_device_id !== params.device.id) {
+      throw new AgentQueueError(403, 'Job bukan milik perangkat ini.');
+    }
+    if (job.status !== 'claimed' && job.status !== 'running') {
+      throw new AgentQueueError(409, `Job tidak dalam status aktif (${job.status}).`);
+    }
+    if (
+      !job.claim_token_hash ||
+      !timingSafeHexEqual(job.claim_token_hash, sha256Hex(params.claimToken))
+    ) {
+      throw new AgentQueueError(403, 'Claim token tidak valid.');
+    }
+    const allowed = job.payload.assets.some((a) => a.storage_key === params.storageKey);
+    if (!allowed) {
+      throw new AgentQueueError(403, 'Asset tidak terdaftar pada job ini.');
+    }
+    return getBlobWithMeta(params.storageKey);
   }
 }

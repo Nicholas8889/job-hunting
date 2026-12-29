@@ -71,6 +71,44 @@ import {
   saveSourceScreenshot,
 } from '../storage/files.js';
 import { deleteOnboardingFile } from '../storage/onboarding-files.js';
+import {
+  decodeBlobPath,
+  deleteBlob,
+  encodeBlobPath,
+  getBlobWithMeta,
+  inferMimeType,
+  isBlobPath,
+  putBlob,
+  shouldUseRemoteBlobStore,
+} from '../storage/blob-store.js';
+
+async function persistSourceScreenshot(
+  slug: string,
+  filename: string,
+  buffer: Buffer
+): Promise<string> {
+  if (shouldUseRemoteBlobStore()) {
+    const safeExt = path.extname(filename || '.png').toLowerCase() || '.png';
+    const allowedExt = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
+    const ext = allowedExt.includes(safeExt) ? safeExt : '.png';
+    const baseName =
+      path
+        .basename(filename || 'screenshot', safeExt)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 32) || 'screenshot';
+    const storedName = `${baseName}_${Date.now()}${ext}`;
+    const ref = await putBlob({
+      storageKey: `applications/${slug}/source/${storedName}`,
+      buffer,
+      mimeType: inferMimeType(storedName, 'image/png'),
+      filename: storedName,
+    });
+    return encodeBlobPath(ref.storage_key);
+  }
+  return saveSourceScreenshot(slug, filename, buffer);
+}
 
 export interface ApiDependencies {
   localWorkspace?: boolean;
@@ -871,7 +909,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
 
     let finalApp = application;
     if (screenshotBuffer) {
-      const savedPath = saveSourceScreenshot(application.slug, screenshotFilename, screenshotBuffer);
+      const savedPath = await persistSourceScreenshot(application.slug, screenshotFilename, screenshotBuffer);
       finalApp = await repo.updateApplication(application.id, {
         screenshot_path: savedPath,
         source_value: screenshotFilename,
@@ -903,8 +941,13 @@ export function createApiApp(deps: ApiDependencies): Hono {
   });
 
   app.delete('/api/applications/:id', async (c) => {
-    const ok = await repo.deleteApplication(c.req.param('id'));
+    const appId = c.req.param('id');
+    const existing = await repo.getApplication(appId);
+    const ok = await repo.deleteApplication(appId);
     if (!ok) return c.json({ error: 'Application not found' }, 404);
+    if (existing?.screenshot_path && isBlobPath(existing.screenshot_path)) {
+      await deleteBlob(existing.screenshot_path);
+    }
     return c.json({ ok: true });
   });
 
@@ -956,7 +999,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
       return c.json({ error: 'File screenshot wajib diunggah.' }, 400);
     }
 
-    const savedPath = saveSourceScreenshot(existing.slug, filename, buffer);
+    const savedPath = await persistSourceScreenshot(existing.slug, filename, buffer);
     const updated = await repo.updateApplication(appId, {
       screenshot_path: savedPath,
       substatus: 'running',
@@ -1501,9 +1544,17 @@ export function createApiApp(deps: ApiDependencies): Hono {
     if (!removed) {
       return c.json({ error: 'Sumber tidak ditemukan.' }, 404);
     }
-    deleteOnboardingFile(removed.file_path);
+    if (isBlobPath(removed.file_path)) {
+      await deleteBlob(removed.file_path);
+    } else {
+      deleteOnboardingFile(removed.file_path);
+    }
     if (removed.image_path && removed.image_path !== removed.file_path) {
-      deleteOnboardingFile(removed.image_path);
+      if (isBlobPath(removed.image_path)) {
+        await deleteBlob(removed.image_path);
+      } else {
+        deleteOnboardingFile(removed.image_path);
+      }
     }
     sseHub.emit('onboarding:updated', state);
     return c.json({ state });
@@ -1854,7 +1905,22 @@ export function createApiApp(deps: ApiDependencies): Hono {
   app.get('/api/applications/:id/source-image', async (c) => {
     const appId = c.req.param('id');
     const application = await repo.getApplication(appId);
-    if (!application || !application.screenshot_path || !isValidLocalPath(application.screenshot_path)) {
+    if (!application || !application.screenshot_path) {
+      return c.json({ error: 'Screenshot not found' }, 404);
+    }
+    if (isBlobPath(application.screenshot_path)) {
+      const blob = await getBlobWithMeta(decodeBlobPath(application.screenshot_path));
+      if (!blob) {
+        return c.json({ error: 'Screenshot not found' }, 404);
+      }
+      return new Response(new Uint8Array(blob.buffer), {
+        headers: {
+          'Content-Type': blob.mimeType,
+          'Cache-Control': 'private, max-age=3600',
+        },
+      });
+    }
+    if (!isValidLocalPath(application.screenshot_path)) {
       return c.json({ error: 'Screenshot not found' }, 404);
     }
     const ext = path.extname(application.screenshot_path).toLowerCase();

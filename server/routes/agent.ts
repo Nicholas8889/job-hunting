@@ -282,5 +282,39 @@ export function createAgentRouter(deps: AgentRouterDeps): Hono {
     }
   });
 
+  router.get('/jobs/:id/asset', async (c) => {
+    const devRes = await requireDevice(c);
+    if (devRes.error || !devRes.device) return devRes.error!;
+    const claimToken = c.req.header('x-claim-token')?.trim() ?? '';
+    const storageKey = c.req.query('key')?.trim() ?? '';
+    if (!claimToken || !storageKey) {
+      return c.json({ error: 'Header X-Claim-Token dan parameter key wajib diisi.' }, 400);
+    }
+    try {
+      const asset = await agentQueue.getJobAsset({
+        device: devRes.device,
+        jobId: c.req.param('id'),
+        claimToken,
+        storageKey,
+      });
+      if (!asset) {
+        return c.json({ error: 'Asset tidak ditemukan.' }, 404);
+      }
+      return new Response(new Uint8Array(asset.buffer), {
+        status: 200,
+        headers: {
+          'Content-Type': asset.mimeType,
+          'Content-Length': String(asset.buffer.length),
+          'Cache-Control': 'private, no-store',
+        },
+      });
+    } catch (err) {
+      if (err instanceof AgentQueueError) {
+        return c.json({ error: err.message }, err.status);
+      }
+      return c.json({ error: err instanceof Error ? err.message : 'Asset download failed' }, 500);
+    }
+  });
+
   return router;
 }

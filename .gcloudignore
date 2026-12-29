@@ -23,6 +23,7 @@
 /packages/
 /tests/
 /launcher/
+/scripts/
 /data/
 
 # Python / caches / build metadata

@@ -8,6 +8,12 @@ import {
   MAX_ONBOARDING_FILE_BYTES,
   saveOnboardingFile,
 } from '../storage/onboarding-files.js';
+import {
+  encodeBlobPath,
+  inferMimeType,
+  putBlob,
+  shouldUseRemoteBlobStore,
+} from '../storage/blob-store.js';
 import { fetchJobUrl } from './pipeline.js';
 
 export const MAX_SOURCE_TEXT_CHARS = 28_000;
@@ -89,14 +95,29 @@ export async function parseOnboardingFileSource(params: {
     );
   }
 
-  const { filePath } = saveOnboardingFile({
-    originalName: path.extname(baseName) ? baseName : `${baseName}${ext}`,
-    buffer: params.buffer,
-  });
+  const sourceId = randomUUID();
+  const safeOriginalName = path.extname(baseName) ? baseName : `${baseName}${ext}`;
+  let filePath: string;
+  if (shouldUseRemoteBlobStore()) {
+    const mimeType = params.mimeType || inferMimeType(safeOriginalName);
+    const ref = await putBlob({
+      storageKey: `onboarding/${sourceId}${ext}`,
+      buffer: params.buffer,
+      mimeType,
+      filename: safeOriginalName,
+    });
+    filePath = encodeBlobPath(ref.storage_key);
+  } else {
+    const saved = saveOnboardingFile({
+      originalName: safeOriginalName,
+      buffer: params.buffer,
+    });
+    filePath = saved.filePath;
+  }
 
   if (isImage) {
     return {
-      id: randomUUID(),
+      id: sourceId,
       source_type: params.sourceType,
       input_kind: 'image',
       label,
@@ -158,7 +179,7 @@ export async function parseOnboardingFileSource(params: {
   }
 
   return {
-    id: randomUUID(),
+    id: sourceId,
     source_type: params.sourceType,
     input_kind: 'file',
     label,

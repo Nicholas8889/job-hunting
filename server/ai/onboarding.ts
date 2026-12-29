@@ -11,6 +11,7 @@ import type {
 } from '../../shared/types.js';
 import { buildMasterSynthesisPrompt } from './prompts.js';
 import { runStructuredAi } from './runner.js';
+import { decodeBlobPath, getBlobWithMeta, isBlobPath } from '../storage/blob-store.js';
 
 const MAX_FIX_PROMPT_INPUT_CHARS = 16_000;
 
@@ -22,14 +23,27 @@ export async function runMasterSynthesis(params: {
   onLog?: (msg: string) => Promise<void> | void;
 }): Promise<MasterSynthesisResult> {
   const usableTextSources = params.sources.filter((s) => s.raw_text.trim().length > 0);
-  const imagePaths = params.sources
+  const rawImagePaths = params.sources
     .map((s) => s.image_path)
     .filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
 
-  if (usableTextSources.length === 0 && imagePaths.length === 0) {
+  if (usableTextSources.length === 0 && rawImagePaths.length === 0) {
     throw new Error(
       'Minimal satu sumber harus berisi teks terbaca atau gambar yang valid sebelum menyusun Master CV & Portfolio.'
     );
+  }
+
+  const imagePaths: string[] = [];
+  for (const imgPath of rawImagePaths) {
+    if (isBlobPath(imgPath)) {
+      const blob = await getBlobWithMeta(decodeBlobPath(imgPath));
+      if (!blob) {
+        throw new Error(`Gambar onboarding tidak ditemukan di storage: ${imgPath}`);
+      }
+      imagePaths.push(`data:${blob.mimeType};base64,${blob.buffer.toString('base64')}`);
+    } else {
+      imagePaths.push(imgPath);
+    }
   }
 
   const stageConfig: AiStageConfig =

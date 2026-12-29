@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { decodeBlobPath, getBlobWithMeta, isBlobPath } from '../storage/blob-store.js';
 import {
   ApplyRevisionResultSchema,
   CompanyResearchSchema,
@@ -258,13 +259,23 @@ async function runStageExtract(
 
   if (ctx.application.source_type === 'screenshot' || ctx.application.screenshot_path) {
     const imgPath = ctx.application.screenshot_path ?? ctx.application.source_value;
-    const isDataOrHttp = /^(data:image\/|https?:\/\/)/i.test(imgPath ?? '');
-    if (!imgPath || (!isDataOrHttp && process.env.AI_RUNNER_MODE !== 'mock' && !existsSync(imgPath))) {
-      const err = new Error(`Screenshot file not found or unreadable: ${imgPath}`);
-      (err as { code?: string }).code = 'unreadable';
-      throw err;
+    if (imgPath && isBlobPath(imgPath)) {
+      const blob = await getBlobWithMeta(decodeBlobPath(imgPath));
+      if (!blob) {
+        const err = new Error(`Screenshot file not found in storage: ${imgPath}`);
+        (err as { code?: string }).code = 'unreadable';
+        throw err;
+      }
+      imagePaths = [`data:${blob.mimeType};base64,${blob.buffer.toString('base64')}`];
+    } else {
+      const isDataOrHttp = /^(data:image\/|https?:\/\/)/i.test(imgPath ?? '');
+      if (!imgPath || (!isDataOrHttp && process.env.AI_RUNNER_MODE !== 'mock' && !existsSync(imgPath))) {
+        const err = new Error(`Screenshot file not found or unreadable: ${imgPath}`);
+        (err as { code?: string }).code = 'unreadable';
+        throw err;
+      }
+      imagePaths = [imgPath];
     }
-    imagePaths = [imgPath];
     prompt = buildExtractJobFromImagePrompt({
       imagePath: imgPath,
       sourceLabel: ctx.application.source_value,
