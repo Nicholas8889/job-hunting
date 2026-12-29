@@ -23,11 +23,11 @@ const ALLOWED_HOSTS = new Set([
 // Populated automatically by .github/workflows/bridge-release.yml at publish time
 // for dual-root SHA-256 verification alongside checksums.txt.
 const PINNED_SHA256 = {
-  'win32-x64': 'd0c2e47e1a000751c4a2454adf54bfdd7eeea68ffb35cb868b3ccdf5a3097a9c',
-  'darwin-arm64': '2224028105279f7ae2506970141d2cf6a88d2be96baf486a65de313c9edc2de2',
-  'darwin-x64': '7731d065cebebaf898302d6910f80156d20d648ac90cfba7ac33078a82d68b10',
-  'linux-x64': '1fbb4e50a5f10596a2bce16be24459e87792215afdc516684dbfd2bb2f5be0cd',
-  'linux-arm64': 'd9b28e4e7e5ebdfb842582e8c017d4876bf3d2f7685f24189372cb5770700f0a',
+  'win32-x64': '15a89a47ca35cd87191da48335baea1c38909d4c8c34e738236b4c4e3d0bdcf3',
+  'darwin-arm64': '54d89c6bec523571631d80706a1e0175abf5301e168c375679de01822b662ee0',
+  'darwin-x64': '781098f1c506ff8ce594d3464ad8297271bbe06bac52bb9c6e0d69c8091e35d0',
+  'linux-x64': 'dd69e5dadf607d081d68b2ebb0cb53a847c364bca68f437bb1f8646f74f021eb',
+  'linux-arm64': 'b21f6c98ad298641f633510a2504ebd73eb09a85e195c5868c005b4e104b3bde',
 };
 
 const PLATFORM_MAP = {

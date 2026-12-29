@@ -61,6 +61,7 @@ export class FirestoreStore implements DocumentStore {
     private readonly options?: {
       appName?: string;
       projectId?: string;
+      databaseId?: string;
       collectionPrefix?: string;
     }
   ) {
@@ -125,7 +126,15 @@ export class FirestoreStore implements DocumentStore {
       }
     }
 
-    const db = fsMod.getFirestore(app);
+    const databaseId = (
+      this.options?.databaseId ??
+      process.env.FIRESTORE_DATABASE_ID ??
+      ''
+    ).trim();
+    const db =
+      databaseId && databaseId !== '(default)'
+        ? fsMod.getFirestore(app, databaseId)
+        : fsMod.getFirestore(app);
     try {
       db.settings({ ignoreUndefinedProperties: true });
     } catch {
