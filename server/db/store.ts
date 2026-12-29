@@ -19,6 +19,8 @@ export const COLLECTIONS = {
   agentPairCodes: 'agent_pair_codes',
   agentDevices: 'agent_devices',
   agentJobs: 'agent_jobs',
+  blobMeta: 'blob_meta',
+  blobChunks: 'blob_chunks',
 } as const;
 
 export type CollectionName = (typeof COLLECTIONS)[keyof typeof COLLECTIONS] | string;

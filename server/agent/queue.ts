@@ -806,7 +806,7 @@ export class AgentQueueService {
         claimed.payload.assets.map(async (asset) => ({
           ...asset,
           download_url:
-            blobDriver === 'gdrive'
+            blobDriver === 'gdrive' || blobDriver === 'firestore'
               ? `${this.getPublicAppUrl()}/api/agent/jobs/${encodeURIComponent(claimed.id)}/asset?key=${encodeURIComponent(asset.storage_key)}`
               : await getBlobSignedReadUrl(asset.storage_key, 5 * 60_000),
         }))

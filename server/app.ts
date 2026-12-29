@@ -8,6 +8,7 @@ import { seedDefaultsIfNeeded } from './db/seed-master.js';
 import { JobHuntingRepo } from './db/repo.js';
 import { AuthService } from './auth/auth.js';
 import { createApiApp } from './routes/api.js';
+import { setBlobDocumentStore } from './storage/blob-store.js';
 import * as defaultAiEngine from './ai/index.js';
 import * as defaultPdfEngine from './render/index.js';
 
@@ -52,6 +53,7 @@ export interface CreatedAppBundle {
  */
 export async function createApp(options?: CreateAppOptions): Promise<CreatedAppBundle> {
   const store = options?.store ?? openStore();
+  setBlobDocumentStore(store);
   await seedDefaultsIfNeeded(store);
 
   const isRemoteHost = Boolean(process.env.VERCEL || process.env.K_SERVICE);
