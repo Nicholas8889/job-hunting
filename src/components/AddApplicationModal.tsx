@@ -1,7 +1,14 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, Link2, Upload, X } from 'lucide-react';
-import type { AiDiscoveryResult, AiStageConfig, ApplicationRecord, AppSettings } from '@shared/types';
+import type {
+  AgentDevicePublic,
+  AiDiscoveryResult,
+  AiStageConfig,
+  ApplicationRecord,
+  AppSettings,
+} from '@shared/types';
 import { DEFAULT_AI_STAGES } from '@shared/schemas';
+import { getProviderAvailability } from '../lib/aiProviders';
 import { AiOverridePicker } from './AiOverridePicker';
 
 function jobLinkKey(value: string) {
@@ -22,12 +29,15 @@ interface AddApplicationModalProps {
   onOpenExisting: (app: ApplicationRecord) => void;
   settings: AppSettings | null;
   discovery: AiDiscoveryResult | null;
+  companionDevices?: AgentDevicePublic[];
+  onboardingReady?: boolean;
   onClose: () => void;
   onSubmit: (payload: {
     source_type: 'link' | 'screenshot';
     source_url?: string;
     screenshot_file?: File;
     ai_override?: AiStageConfig;
+    defer_processing?: boolean;
   }) => Promise<void>;
 }
 
@@ -36,6 +46,8 @@ export function AddApplicationModal({
   onOpenExisting,
   settings,
   discovery,
+  companionDevices = [],
+  onboardingReady = true,
   onClose,
   onSubmit,
 }: AddApplicationModalProps) {
@@ -53,6 +65,9 @@ export function AddApplicationModal({
     app.source_type === 'link' && jobLinkKey(app.source_value) === linkKey
   );
   const defaultConfig = settings?.ai_stages.extract_research ?? DEFAULT_AI_STAGES.extract_research;
+  const effectiveConfig = aiOverride ?? defaultConfig;
+  const availability = getProviderAvailability(effectiveConfig.cli, discovery, companionDevices);
+  const canProcessNow = onboardingReady && availability.status === 'ready';
 
   const handleFile = (file: File | null) => {
     setError(null);
@@ -70,8 +85,7 @@ export function AddApplicationModal({
     setPreviewUrl(URL.createObjectURL(file));
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitWithMode = async (deferProcessing: boolean) => {
     setError(null);
 
     if (sourceType === 'link') {
@@ -92,6 +106,7 @@ export function AddApplicationModal({
         source_url: sourceType === 'link' ? sourceUrl.trim() : undefined,
         screenshot_file: sourceType === 'screenshot' ? screenshotFile ?? undefined : undefined,
         ai_override: aiOverride ?? undefined,
+        defer_processing: deferProcessing,
       });
       if (previewUrl) URL.revokeObjectURL(previewUrl);
       onClose();
@@ -100,6 +115,11 @@ export function AddApplicationModal({
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitWithMode(!canProcessNow);
   };
 
   return (
@@ -119,7 +139,9 @@ export function AddApplicationModal({
               Add Application
             </h2>
             <p style={{ margin: '3px 0 0', fontSize: 12.5, color: 'var(--ink-muted)' }}>
-              Baris langsung muncul di tabel dan pemrosesan berjalan otomatis di latar belakang.
+              {canProcessNow
+                ? 'Baris langsung muncul di tabel. Bisa langsung diproses atau disimpan ke antrian dulu.'
+                : 'Lowongan disimpan ke antrian dulu dan siap diproses begitu setup Master & CLI selesai.'}
             </p>
           </div>
           <button
@@ -134,6 +156,18 @@ export function AddApplicationModal({
         </div>
 
         <div className="modal-body" style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+          {!canProcessNow && (
+            <div className="banner banner-info" style={{ fontSize: 12.5 }}>
+              <strong>Mode antrian aktif:</strong>{' '}
+              {!onboardingReady && availability.status !== 'ready'
+                ? 'Setup Master dan akses AI CLI / API Key belum siap. '
+                : !onboardingReady
+                  ? 'Setup Master belum selesai. '
+                  : `${availability.detail} `}
+              Link tetap bisa disimpan sekarang dan diproses nanti kapan saja.
+            </div>
+          )}
+
           <div>
             <label className="field-label">Sumber lowongan</label>
             <div className="seg-toggle" role="tablist">
@@ -271,8 +305,26 @@ export function AddApplicationModal({
           <button type="button" className="btn-secondary" onClick={onClose} disabled={submitting}>
             Batal
           </button>
+          {canProcessNow && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={submitting}
+              onClick={() => void submitWithMode(true)}
+            >
+              Simpan ke antrian
+            </button>
+          )}
           <button type="submit" className="btn-primary" disabled={submitting}>
-            {submitting ? 'Mengirim…' : existing ? 'Tetap tambahkan' : 'Submit'}
+            {submitting
+              ? 'Menyimpan…'
+              : !canProcessNow
+                ? existing
+                  ? 'Tetap simpan ke antrian'
+                  : 'Simpan ke antrian'
+                : existing
+                  ? 'Tetap tambahkan'
+                  : 'Submit'}
           </button>
         </div>
       </form>

@@ -322,6 +322,12 @@ export const CreateApplicationRequestSchema = z.object({
   screenshot_data_url: z.string().optional(),
   screenshot_filename: z.string().optional(),
   ai_override: AiStageConfigSchema.optional(),
+  defer_processing: z.boolean().optional(),
+});
+
+export const ProcessQueuedApplicationsRequestSchema = z.object({
+  ids: z.array(z.string().min(1)).optional(),
+  ai_override: AiStageConfigSchema.optional(),
 });
 
 export const UpdateApplicationStatusSchema = z.object({

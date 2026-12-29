@@ -62,6 +62,12 @@ export function isApplicationBusy(app: Pick<ApplicationRecord, 'substatus'>): bo
   return app.substatus === 'running' || app.substatus === 'waiting_agent';
 }
 
+export function isApplicationQueued(
+  app: Pick<ApplicationRecord, 'stage' | 'substatus' | 'job_data'>
+): boolean {
+  return app.stage === 'prepare' && app.substatus === 'idle' && !app.job_data;
+}
+
 export interface ProviderAvailability {
   status: 'ready' | 'offline_bridge' | 'cli_missing' | 'key_missing' | 'needs_bridge';
   badge: string;

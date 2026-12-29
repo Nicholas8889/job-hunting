@@ -30,6 +30,7 @@ import {
   MasterBundleSchema,
   OnboardingSourceTypeSchema,
   PartialAppSettingsSchema,
+  ProcessQueuedApplicationsRequestSchema,
   RetryStageRequestSchema,
   RunIterateRequestSchema,
   SaveDocumentSchema,
@@ -836,6 +837,80 @@ export function createApiApp(deps: ApiDependencies): Hono {
     return c.json({ applications: await repo.listApplications() });
   });
 
+  function queuedRolePlaceholder(sourceType: 'link' | 'screenshot', sourceValue: string): string {
+    if (sourceType === 'screenshot') return 'Screenshot (belum diproses)';
+    try {
+      const u = new URL(sourceValue);
+      const lastSeg = u.pathname.replace(/\/+$/, '').split('/').filter(Boolean).pop();
+      if (lastSeg && lastSeg.length >= 3 && !/^\d+$/.test(lastSeg)) {
+        const cleaned = decodeURIComponent(lastSeg).replace(/[-_]+/g, ' ').trim();
+        return cleaned.length > 52 ? `${cleaned.slice(0, 49)}…` : cleaned;
+      }
+      return 'Lowongan (belum diproses)';
+    } catch {
+      return 'Lowongan (belum diproses)';
+    }
+  }
+
+  function isQueuedApp(appRec: { stage: string; substatus: string; job_data: unknown }): boolean {
+    return appRec.stage === 'prepare' && appRec.substatus === 'idle' && !appRec.job_data;
+  }
+
+  async function checkIntakeReadiness(params: {
+    aiOverride?: AiStageConfig;
+    oidcToken?: string;
+    userId?: string | null;
+  }): Promise<{ onboardingReady: boolean; aiReady: boolean; deferReason: string | null }> {
+    const onboardingState = await repo.getOnboardingState();
+    const onboardingReady = onboardingState.status === 'ready';
+
+    if (process.env.AI_RUNNER_MODE === 'mock') {
+      return {
+        onboardingReady,
+        aiReady: true,
+        deferReason: onboardingReady ? null : 'Disimpan di antrian · menunggu setup Master',
+      };
+    }
+
+    const settings = await repo.getSettings();
+    const effectiveConfig = params.aiOverride ?? settings.ai_stages.extract_research;
+    let aiReady = false;
+    try {
+      const discovery = await aiEngine.discoverAiClis(false, {
+        apiKeys: settings.ai_api_keys,
+        oidcToken: params.oidcToken,
+      });
+      if (isLocalBridgeCli(effectiveConfig.cli)) {
+        const localInfo = discovery.clis.find((cli) => cli.cli === effectiveConfig.cli);
+        if (localInfo?.installed) {
+          aiReady = true;
+        } else if (params.userId) {
+          const devices = await agentQueue.listDevices(params.userId);
+          aiReady = devices.some(
+            (d) =>
+              d.status === 'active' &&
+              d.online &&
+              d.capabilities.clis.some((cli) => cli.id === effectiveConfig.cli && cli.installed)
+          );
+        }
+      } else {
+        aiReady = Boolean(discovery.clis.find((cli) => cli.cli === effectiveConfig.cli)?.installed);
+      }
+    } catch {
+      aiReady = false;
+    }
+
+    let deferReason: string | null = null;
+    if (!onboardingReady && !aiReady) {
+      deferReason = 'Disimpan di antrian · menunggu setup Master & akses CLI';
+    } else if (!aiReady) {
+      deferReason = 'Disimpan di antrian · menunggu akses CLI / API Key';
+    } else if (!onboardingReady) {
+      deferReason = 'Disimpan di antrian · menunggu setup Master';
+    }
+    return { onboardingReady, aiReady, deferReason };
+  }
+
   app.post('/api/applications', async (c) => {
     const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
     const contentType = c.req.header('content-type') ?? '';
@@ -844,13 +919,20 @@ export function createApiApp(deps: ApiDependencies): Hono {
     let screenshotBuffer: Buffer | null = null;
     let screenshotFilename = 'screenshot.png';
     let aiOverride: AiStageConfig | undefined;
+    let deferProcessing: boolean | undefined;
 
     if (contentType.includes('multipart/form-data')) {
       const formData = await c.req.formData();
       const rawType = String(formData.get('source_type') ?? '');
       const rawUrl = String(formData.get('source_url') ?? '').trim();
       const rawOverride = formData.get('ai_override');
+      const rawDefer = formData.get('defer_processing');
       const fileEntry = formData.get('screenshot') ?? formData.get('file');
+
+      if (typeof rawDefer === 'string') {
+        if (rawDefer === 'true' || rawDefer === '1') deferProcessing = true;
+        else if (rawDefer === 'false' || rawDefer === '0') deferProcessing = false;
+      }
 
       if (fileEntry && typeof fileEntry !== 'string') {
         sourceType = 'screenshot';
@@ -883,6 +965,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
       sourceType = parsed.data.source_type;
       sourceUrl = parsed.data.source_url?.trim() ?? '';
       aiOverride = parsed.data.ai_override;
+      deferProcessing = parsed.data.defer_processing;
 
       if (sourceType === 'screenshot' && parsed.data.screenshot_data_url) {
         try {
@@ -902,9 +985,22 @@ export function createApiApp(deps: ApiDependencies): Hono {
       return c.json({ error: 'File screenshot wajib diunggah.' }, 400);
     }
 
+    const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
+    const sessionUser = deps.localWorkspace ? { id: 'local' } : await auth.verifySession(token);
+    const shouldCheckReadiness = deferProcessing === undefined;
+    const readiness = shouldCheckReadiness
+      ? await checkIntakeReadiness({ aiOverride, oidcToken, userId: sessionUser?.id ?? null })
+      : null;
+
+    const shouldQueueOnly =
+      deferProcessing === true ||
+      (deferProcessing === undefined && Boolean(readiness?.deferReason));
+
+    const sourceValue = sourceType === 'link' ? sourceUrl : screenshotFilename;
     const application = await repo.createApplication({
       source_type: sourceType,
-      source_value: sourceType === 'link' ? sourceUrl : screenshotFilename,
+      source_value: sourceValue,
+      role_title: shouldQueueOnly ? queuedRolePlaceholder(sourceType, sourceValue) : undefined,
     });
 
     let finalApp = application;
@@ -916,8 +1012,25 @@ export function createApiApp(deps: ApiDependencies): Hono {
       });
     }
 
+    if (shouldQueueOnly) {
+      const queuedReason =
+        readiness?.deferReason || 'Disimpan di antrian · siap diproses';
+      const queuedApp = await repo.updateApplication(finalApp.id, {
+        substatus: 'idle',
+        waiting_action: 'Belum diproses',
+        activity_text: queuedReason,
+        error_code: null,
+        error_message: null,
+        error_stage: null,
+      });
+      await repo.addActivityLog(queuedApp.id, queuedReason);
+      sseHub.emit('application:created', queuedApp, queuedApp.id);
+      return c.json({ application: queuedApp, queued: true }, 201);
+    }
+
     const initialRunning = await repo.updateApplication(finalApp.id, {
       substatus: 'running',
+      waiting_action: null,
       activity_text: 'Memulai pemrosesan lowongan…',
       error_code: null,
       error_message: null,
@@ -931,7 +1044,45 @@ export function createApiApp(deps: ApiDependencies): Hono {
       await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
     });
 
-    return c.json({ application: initialRunning }, 201);
+    return c.json({ application: initialRunning, queued: false }, 201);
+  });
+
+  app.post('/api/applications/process-queued', async (c) => {
+    const oidcToken = c.req.header('x-vercel-oidc-token') || undefined;
+    const body = await c.req.json().catch(() => ({}));
+    const parsed = ProcessQueuedApplicationsRequestSchema.safeParse(body);
+    const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
+    const idFilter = parsed.success && parsed.data.ids?.length ? new Set(parsed.data.ids) : null;
+
+    const allApps = await repo.listApplications();
+    const targets = allApps.filter((a) => isQueuedApp(a) && (!idFilter || idFilter.has(a.id)));
+    if (targets.length === 0) {
+      return c.json({ started_count: 0, applications: [] });
+    }
+
+    const started: typeof targets = [];
+    for (const target of targets) {
+      await repo.refreshMasterSnapshot(target.id);
+      const updated = await repo.updateApplication(target.id, {
+        substatus: 'running',
+        waiting_action: null,
+        activity_text: 'Memulai pemrosesan dari antrian…',
+        error_code: null,
+        error_message: null,
+        error_stage: null,
+      });
+      const log = await repo.addActivityLog(target.id, 'Pemrosesan dimulai dari antrian');
+      sseHub.emit('application:updated', updated, target.id);
+      sseHub.emit('activity:added', log, target.id);
+      started.push(updated);
+
+      enqueueAppJob(target.id, 'extract_research', async () => {
+        const ctx = await buildAiContext(target.id, oidcToken);
+        await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
+      });
+    }
+
+    return c.json({ started_count: started.length, applications: started }, 202);
   });
 
   app.get('/api/applications/:id', async (c) => {
@@ -1030,19 +1181,34 @@ export function createApiApp(deps: ApiDependencies): Hono {
     const parsed = RetryStageRequestSchema.safeParse(body);
     const aiOverride = parsed.success ? parsed.data.ai_override : undefined;
 
+    const wasQueued = isQueuedApp(existing) && !existing.error_stage;
+    if (wasQueued) {
+      await repo.refreshMasterSnapshot(appId);
+    }
+
     const updated = await repo.updateApplication(appId, {
       substatus: 'running',
-      activity_text: 'Mengulang tahap yang gagal…',
+      waiting_action: null,
+      activity_text: wasQueued ? 'Memulai pemrosesan dari antrian…' : 'Mengulang tahap yang gagal…',
       error_code: null,
       error_message: null,
     });
-    const log = await repo.addActivityLog(appId, `Retry dijalankan (${existing.error_stage || existing.stage})`);
+    const log = await repo.addActivityLog(
+      appId,
+      wasQueued
+        ? 'Pemrosesan dimulai dari antrian'
+        : `Retry dijalankan (${existing.error_stage || existing.stage})`
+    );
     sseHub.emit('application:updated', updated, appId);
     sseHub.emit('activity:added', log, appId);
 
     enqueueAppJob(appId, existing.error_stage || 'extract_research', async () => {
       const ctx = await buildAiContext(appId, oidcToken);
-      await aiEngine.retryFailedStage(ctx, aiOverride);
+      if (wasQueued) {
+        await aiEngine.runIntakeAndGenerate(ctx, aiOverride);
+      } else {
+        await aiEngine.retryFailedStage(ctx, aiOverride);
+      }
     });
 
     return c.json({ ok: true, application: updated });

@@ -520,6 +520,20 @@ export class JobHuntingRepo {
     return stripMasterSnapshot(doc);
   }
 
+  async refreshMasterSnapshot(appId: string): Promise<void> {
+    const existing = await this.store.getDoc<StoredApplicationDoc>(COLLECTIONS.applications, appId);
+    if (!existing) return;
+    const master = await this.getMasterDocuments();
+    await this.store.updateDoc<StoredApplicationDoc>(COLLECTIONS.applications, appId, {
+      master_snapshot: {
+        master_cv: cloneJson(master.master_cv),
+        master_fact_bank: master.master_fact_bank,
+        master_portfolio: cloneJson(master.master_portfolio),
+      },
+      updated_at: new Date().toISOString(),
+    });
+  }
+
   async updateApplication(
     id: string,
     patch: {

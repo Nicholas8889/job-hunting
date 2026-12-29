@@ -67,6 +67,10 @@ export function ProgressTrack({ application, compact = false }: ProgressTrackPro
     sublineText = application.waiting_action
       ? `Waiting · ${application.waiting_action}`
       : 'Waiting · Perlu tindakan';
+  } else if (application.stage === 'prepare' && application.substatus === 'idle' && !application.job_data) {
+    sublineClass = 'is-waiting';
+    dotClass = 'dot-waiting';
+    sublineText = application.activity_text || 'Disimpan di antrian · belum diproses';
   }
 
   return (

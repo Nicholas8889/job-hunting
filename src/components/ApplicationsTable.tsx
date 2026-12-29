@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Search, RotateCcw } from 'lucide-react';
+import { Play, Search, RotateCcw } from 'lucide-react';
 import type { ApplicationOutcome, ApplicationRecord } from '@shared/types';
+import { isApplicationQueued } from '../lib/aiProviders';
 import { formatShortDate } from '../lib/format';
 import { ProgressTrack, STAGES } from './ProgressTrack';
 
@@ -38,6 +39,8 @@ function OutcomeSelect({ app, onChange }: {
 
 interface ApplicationsTableProps {
   onOutcomeChange: (id: string, outcome: ApplicationOutcome | null) => Promise<void>;
+  onProcessQueued?: (ids?: string[]) => Promise<void>;
+  processingQueue?: boolean;
   applications: ApplicationRecord[];
   selectedId: string | null;
   onSelect: (app: ApplicationRecord) => void;
@@ -50,12 +53,14 @@ export function ApplicationsTable({
   selectedId,
   onSelect,
   onOutcomeChange,
+  onProcessQueued,
+  processingQueue = false,
   onOpenAdd,
   loading,
 }: ApplicationsTableProps) {
   const [filters, setFilters] = useState(emptyFilters);
   const [query, setQuery] = useState('');
-  const [actionOnly, setActionOnly] = useState(false);
+  const [modeFilter, setModeFilter] = useState<'all' | 'action' | 'queued'>('all');
 
   const search = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -85,7 +90,10 @@ export function ApplicationsTable({
     return (
       <div className="empty-sheet">
         <h2 className="font-display">Belum ada lamaran</h2>
-        <p>Tempel link atau unggah screenshot lowongan untuk menyiapkan CV dan portofolio pertama Anda.</p>
+        <p>
+          Tempel link atau unggah screenshot lowongan sekarang — meskipun setup Master atau CLI
+          belum selesai, link akan disimpan di antrian dulu.
+        </p>
         <button type="button" className="btn-primary" onClick={onOpenAdd}>
           + Add Application
         </button>
@@ -105,7 +113,7 @@ export function ApplicationsTable({
     if (stage && stage !== app.stage) return false;
     if (status && status !== (app.outcome ?? 'ongoing')) return false;
     const text = [
-      app.role_title, app.company_name, app.applied_at, formatShortDate(app.applied_at),
+      app.role_title, app.company_name, app.source_value, app.applied_at, formatShortDate(app.applied_at),
       STAGES.find(s => s.key === app.stage)?.label, outcomes[app.outcome ?? 'ongoing'],
     ].join(' ').toLowerCase();
     return terms.every(term => text.includes(term));
@@ -131,23 +139,41 @@ export function ApplicationsTable({
   const reset = () => {
     setFilters(emptyFilters);
     setQuery('');
-    setActionOnly(false);
+    setModeFilter('all');
   };
-  const filtered = query || actionOnly || Object.values(filters).some(Boolean);
+  const filtered = query || modeFilter !== 'all' || Object.values(filters).some(Boolean);
   const pending = matches.filter(needsAction);
-  const rows = actionOnly ? pending : matches;
+  const queued = matches.filter(isApplicationQueued);
+  const totalQueued = applications.filter(isApplicationQueued);
+  const rows = modeFilter === 'action' ? pending : modeFilter === 'queued' ? queued : matches;
 
   return (
     <>
       <div className="sheet-tools">
         <div role="group" aria-label="Filter lamaran">
-          <button aria-pressed={!actionOnly} onClick={() => setActionOnly(false)}>
+          <button aria-pressed={modeFilter === 'all'} onClick={() => setModeFilter('all')}>
             Semua <b>{matches.length}</b>
           </button>
-          <button aria-pressed={actionOnly} onClick={() => setActionOnly(true)}>
+          <button aria-pressed={modeFilter === 'action'} onClick={() => setModeFilter('action')}>
             Perlu tindakan <b>{pending.length}</b>
           </button>
+          {(totalQueued.length > 0 || modeFilter === 'queued') && (
+            <button aria-pressed={modeFilter === 'queued'} onClick={() => setModeFilter('queued')}>
+              Antrean <b>{queued.length}</b>
+            </button>
+          )}
         </div>
+        {onProcessQueued && totalQueued.length > 0 && (
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            disabled={processingQueue}
+            onClick={() => void onProcessQueued()}
+          >
+            <Play size={12} />{' '}
+            {processingQueue ? 'Memulai…' : `Proses antrian (${totalQueued.length})`}
+          </button>
+        )}
         {filtered && <button className="reset-filters" onClick={reset}><RotateCcw size={14} /> Reset filter</button>}
         <label>
           <Search size={17} aria-hidden="true" />
@@ -179,7 +205,8 @@ export function ApplicationsTable({
         <tbody>
           {rows.map((app) => {
             const isSelected = app.id === selectedId;
-            const role = app.role_title || 'Memproses lowongan…';
+            const isQueued = isApplicationQueued(app);
+            const role = app.role_title || (isQueued ? 'Lowongan (belum diproses)' : 'Memproses lowongan…');
             const company = app.company_name || '—';
 
             return (
@@ -213,7 +240,23 @@ export function ApplicationsTable({
                   </span>
                 </td>
                 <td className="col-progress">
-                  <ProgressTrack application={app} />
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                    <ProgressTrack application={app} />
+                    {isQueued && onProcessQueued && (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        disabled={processingQueue}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void onProcessQueued([app.id]);
+                        }}
+                        style={{ flexShrink: 0 }}
+                      >
+                        <Play size={11} /> Proses
+                      </button>
+                    )}
+                  </div>
                 </td>
                 <td className="col-status" onClick={e => e.stopPropagation()}>
                   <OutcomeSelect app={app} onChange={onOutcomeChange} />

@@ -115,6 +115,7 @@ export const api = {
     source_url?: string;
     screenshot_file?: File;
     ai_override?: AiStageConfig;
+    defer_processing?: boolean;
   }): Promise<ApplicationRecord> {
     if (input.source_type === 'screenshot' && input.screenshot_file) {
       const form = new FormData();
@@ -122,6 +123,9 @@ export const api = {
       form.append('screenshot', input.screenshot_file);
       if (input.ai_override) {
         form.append('ai_override', JSON.stringify(input.ai_override));
+      }
+      if (input.defer_processing !== undefined) {
+        form.append('defer_processing', String(input.defer_processing));
       }
       const res = await request<{ application: ApplicationRecord }>('/api/applications', {
         method: 'POST',
@@ -135,9 +139,23 @@ export const api = {
         source_type: input.source_type,
         source_url: input.source_url,
         ai_override: input.ai_override,
+        defer_processing: input.defer_processing,
       }),
     });
     return res.application;
+  },
+
+  async processQueuedApplications(params?: {
+    ids?: string[];
+    ai_override?: AiStageConfig;
+  }): Promise<{ started_count: number; applications: ApplicationRecord[] }> {
+    return request<{ started_count: number; applications: ApplicationRecord[] }>(
+      '/api/applications/process-queued',
+      {
+        method: 'POST',
+        body: JSON.stringify(params ?? {}),
+      }
+    );
   },
 
   async deleteApplication(id: string): Promise<void> {

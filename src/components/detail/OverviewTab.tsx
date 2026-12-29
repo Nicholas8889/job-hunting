@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { ExternalLink, RefreshCw, Upload } from 'lucide-react';
+import { ExternalLink, Play, RefreshCw, Upload } from 'lucide-react';
 import type {
   AiDiscoveryResult,
   AiStageConfig,
@@ -8,6 +8,7 @@ import type {
   ApplicationOutcome,
 } from '@shared/types';
 import { DEFAULT_AI_STAGES } from '@shared/schemas';
+import { isApplicationQueued } from '../../lib/aiProviders';
 import { formatDateTime, formatShortDate, safeUrl } from '../../lib/format';
 import { AiOverridePicker } from '../AiOverridePicker';
 
@@ -38,6 +39,7 @@ export function OverviewTab({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const isRunning = app.substatus === 'running';
+  const isQueued = isApplicationQueued(app);
   const defaultStageConfig = settings?.ai_stages.extract_research ?? DEFAULT_AI_STAGES.extract_research;
 
   const handleRetry = async () => {
@@ -77,6 +79,37 @@ export function OverviewTab({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
+      {/* Queued / Unprocessed Banner */}
+      {isQueued && (
+        <div className="banner banner-info" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div>
+            <strong>Tersimpan di antrian (belum diproses)</strong>
+            <div style={{ marginTop: 3 }}>
+              {app.activity_text ||
+                'Link ini sudah aman disimpan. Klik Proses sekarang begitu CLI / API Key dan Master siap.'}
+            </div>
+          </div>
+          <AiOverridePicker
+            label="Model / CLI untuk memproses"
+            defaultConfig={defaultStageConfig}
+            discovery={discovery}
+            value={modelOverride}
+            onChange={setModelOverride}
+            compact
+          />
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              disabled={busy || isRunning}
+              onClick={handleRetry}
+            >
+              <Play size={13} /> {busy ? 'Memulai…' : 'Proses sekarang'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Error / Recovery Banners */}
       {app.substatus === 'error' && (
         <div className="banner banner-error" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

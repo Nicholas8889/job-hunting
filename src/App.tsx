@@ -64,6 +64,8 @@ function WorkspaceApp({
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [discovery, setDiscovery] = useState<AiDiscoveryResult | null>(null);
   const [onboarding, setOnboarding] = useState<MasterOnboardingState | null>(null);
+  const [showOnboardingMode, setShowOnboardingMode] = useState(false);
+  const [processingQueue, setProcessingQueue] = useState(false);
   const [syncMode, setSyncMode] = useState<LiveSyncMode>('sse');
 
   const selectedIdRef = useRef<string | null>(null);
@@ -200,19 +202,49 @@ function WorkspaceApp({
     source_url?: string;
     screenshot_file?: File;
     ai_override?: AiStageConfig;
+    defer_processing?: boolean;
   }) => {
     const created = await api.createApplication(payload);
     void loadApplications();
     setFilterVersion(version => version + 1);
     setApplications((prev) => [created, ...prev.filter((a) => a.id !== created.id)]);
-    pushToast('Lamaran ditambahkan. Pemrosesan berjalan di latar belakang.', 'success');
+    if (created.stage === 'prepare' && created.substatus === 'idle' && !created.job_data) {
+      pushToast('Lowongan disimpan ke antrian. Siap diproses setelah setup / akses CLI siap.', 'info');
+    } else {
+      pushToast('Lamaran ditambahkan. Pemrosesan berjalan di latar belakang.', 'success');
+    }
+  };
+
+  const handleProcessQueued = async (ids?: string[]) => {
+    setProcessingQueue(true);
+    try {
+      const res = await api.processQueuedApplications(ids ? { ids } : undefined);
+      if (res.started_count === 0) {
+        pushToast('Tidak ada lowongan antrean yang perlu diproses.', 'info');
+      } else {
+        pushToast(
+          res.started_count === 1
+            ? 'Memulai pemrosesan lowongan dari antrian…'
+            : `Memulai pemrosesan ${res.started_count} lowongan dari antrian…`,
+          'success'
+        );
+      }
+      await Promise.all([
+        loadApplications(),
+        selectedIdRef.current ? loadDetail(selectedIdRef.current, true) : Promise.resolve(),
+      ]);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Gagal memulai antrian.', 'error');
+    } finally {
+      setProcessingQueue(false);
+    }
   };
 
   const handleRetry = async (override?: AiStageConfig) => {
     if (!selectedId) return;
     try {
       await api.retryStage(selectedId, override);
-      pushToast('Menjalankan ulang tahap yang gagal…', 'info');
+      pushToast('Menjalankan pemrosesan lowongan…', 'info');
       await Promise.all([loadApplications(), loadDetail(selectedId, true)]);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Gagal menjalankan Retry.', 'error');
@@ -260,7 +292,8 @@ function WorkspaceApp({
     }
   };
 
-  const showOnboardingWizard = onboarding !== null && onboarding.status !== 'ready';
+  const onboardingIncomplete = onboarding !== null && onboarding.status !== 'ready';
+  const showOnboardingWizard = showOnboardingMode && onboardingIncomplete;
 
   return (
     <div className="app-shell">
@@ -272,11 +305,13 @@ function WorkspaceApp({
           onStateChange={(next) => {
             setOnboarding(next);
             if (next.status === 'ready') {
+              setShowOnboardingMode(false);
               void loadApplications();
             }
           }}
           onOpenSettings={() => setShowSettings(true)}
           onOpenCompanion={!localWorkspace ? () => setShowCompanionModal(true) : undefined}
+          onOpenJobs={() => setShowOnboardingMode(false)}
           onNotify={pushToast}
         />
       ) : (
@@ -338,6 +373,37 @@ function WorkspaceApp({
             </div>
           </header>
 
+          {onboardingIncomplete && (
+            <div
+              className="banner banner-info"
+              role="status"
+              style={{
+                borderRadius: 0,
+                borderLeft: 0,
+                borderRight: 0,
+                borderTop: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 12,
+                padding: '10px 24px',
+                flexWrap: 'wrap',
+              }}
+            >
+              <span style={{ fontSize: 12.5 }}>
+                <strong>Setup Master belum selesai.</strong> Anda tetap bisa menambahkan dan
+                mengantrekan link lowongan sekarang, lalu memprosesnya begitu Master &amp; akses CLI siap.
+              </span>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                onClick={() => setShowOnboardingMode(true)}
+              >
+                Setup Master
+              </button>
+            </div>
+          )}
+
           {/* Main Split Workspace — table keeps scroll & row position when drawer opens */}
           <main className="workspace-body">
             <section className="table-pane">
@@ -347,6 +413,8 @@ function WorkspaceApp({
                 selectedId={selectedId}
                 onSelect={handleSelectRow}
                 onOutcomeChange={(id, outcome) => handleUpdateStatus(id, outcome ? 'outcome' : 'ongoing', outcome)}
+                onProcessQueued={handleProcessQueued}
+                processingQueue={processingQueue}
                 onOpenAdd={() => setShowAddModal(true)}
                 loading={loadingList}
               />
@@ -385,6 +453,8 @@ function WorkspaceApp({
               }}
               settings={settings}
               discovery={discovery}
+              companionDevices={companion.devices}
+              onboardingReady={!onboardingIncomplete}
               onClose={() => setShowAddModal(false)}
               onSubmit={handleCreateApplication}
             />
@@ -404,8 +474,10 @@ function WorkspaceApp({
           onOpenOnboarding={(nextState) => {
             if (nextState) {
               setOnboarding(nextState);
+              if (nextState.status !== 'ready') setShowOnboardingMode(true);
             } else {
               void loadOnboarding();
+              setShowOnboardingMode(true);
             }
           }}
           companionDevices={!localWorkspace ? companion.devices : undefined}

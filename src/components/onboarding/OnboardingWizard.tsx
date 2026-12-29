@@ -46,6 +46,7 @@ export interface OnboardingWizardProps {
   onStateChange: (next: MasterOnboardingState) => void;
   onOpenSettings: () => void;
   onOpenCompanion?: () => void;
+  onOpenJobs?: () => void;
   onNotify: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -189,6 +190,7 @@ export function OnboardingWizard({
   onStateChange,
   onOpenSettings,
   onOpenCompanion,
+  onOpenJobs,
   onNotify,
 }: OnboardingWizardProps) {
   const [step, setStep] = useState<WizardStep>(() =>
@@ -468,6 +470,15 @@ export function OnboardingWizard({
           <span className="onboarding-header-pill font-mono-meta">Setup Master</span>
         </div>
         <div className="topbar-actions">
+          {onOpenJobs && (
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={onOpenJobs}
+            >
+              <ArrowLeft size={14} /> Daftar Lowongan
+            </button>
+          )}
           <button
             type="button"
             className="btn-ghost btn-sm"
