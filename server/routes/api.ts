@@ -139,6 +139,10 @@ function mergeMaskedApiKeys(
   };
 }
 
+function isRemoteHost(): boolean {
+  return Boolean(process.env.VERCEL || process.env.K_SERVICE);
+}
+
 function buildAllowedOrigins(): Set<string> {
   const allowed = new Set<string>();
   const envList = process.env.ALLOWED_ORIGINS ?? '';
@@ -152,7 +156,7 @@ function buildAllowedOrigins(): Set<string> {
   if (vercelUrl) {
     allowed.add(vercelUrl.startsWith('http') ? vercelUrl.replace(/\/+$/, '') : `https://${vercelUrl}`);
   }
-  if (!process.env.VERCEL) {
+  if (!isRemoteHost()) {
     allowed.add('http://localhost:5173');
     allowed.add('http://127.0.0.1:5173');
     allowed.add('http://localhost:3456');
@@ -1540,8 +1544,8 @@ export function createApiApp(deps: ApiDependencies): Hono {
     const settings = await repo.getSettings();
     const effectiveConfig = aiOverride ?? settings.ai_stages.master_synthesis ?? settings.ai_stages.write_docs;
 
-    // On Vercel / remote mode, delegate local CLI (`codex` / `agy`) execution to the Go Companion Bridge queue
-    if (!deps.localWorkspace && process.env.VERCEL && isLocalBridgeCli(effectiveConfig.cli)) {
+    // On Vercel / Cloud Run remote mode, delegate local CLI (`codex` / `agy`) execution to the Go Companion Bridge queue
+    if (!deps.localWorkspace && isRemoteHost() && isLocalBridgeCli(effectiveConfig.cli)) {
       const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
       const sessionUser = await auth.verifySession(token);
       if (!sessionUser) {
@@ -1825,7 +1829,7 @@ export function createApiApp(deps: ApiDependencies): Hono {
         apiKeys: settings.ai_api_keys,
         oidcToken,
       });
-      if (!deps.localWorkspace && process.env.VERCEL) {
+      if (!deps.localWorkspace && isRemoteHost()) {
         const token = extractSessionToken(c.req.header('cookie'), c.req.header('authorization'));
         const sessionUser = await auth.verifySession(token);
         if (sessionUser) {

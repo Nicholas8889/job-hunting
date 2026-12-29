@@ -785,7 +785,7 @@ export class JobHuntingRepo {
 
     await this.store.setDoc<DocumentVersionRecord<T>>(COLLECTIONS.documentVersions, id, doc);
 
-    if (params.persistToDisk !== false && !process.env.VERCEL) {
+    if (params.persistToDisk !== false && !process.env.VERCEL && !process.env.K_SERVICE) {
       try {
         saveDocumentVersionSnapshot(app.slug, params.doc_type, versionNum, params.content);
       } catch {

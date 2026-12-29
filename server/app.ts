@@ -54,15 +54,16 @@ export async function createApp(options?: CreateAppOptions): Promise<CreatedAppB
   const store = options?.store ?? openStore();
   await seedDefaultsIfNeeded(store);
 
+  const isRemoteHost = Boolean(process.env.VERCEL || process.env.K_SERVICE);
   const auth = new AuthService(store, { now: options?.authNow });
-  const localWorkspace = !!options?.localWorkspace && store.driver === 'local' && !process.env.VERCEL;
+  const localWorkspace = !!options?.localWorkspace && store.driver === 'local' && !isRemoteHost;
   if (!localWorkspace) await auth.seedFromEnvIfConfigured();
 
   const repo = new JobHuntingRepo(store);
 
   // Recover cleanly from any interrupted `running` jobs on local server restart only.
-  // On Vercel, cold starts run concurrently with active cloud/agent jobs and must not reset them.
-  if (!process.env.VERCEL) {
+  // On Vercel/Cloud Run, container starts run concurrently with active cloud/agent jobs and must not reset them.
+  if (!isRemoteHost) {
     const interrupted = await repo.markInterruptedJobsOnStartup();
     if (interrupted.length > 0 && !process.env.VITEST) {
       console.log(`[startup] Marked ${interrupted.length} interrupted job(s) as error (Retry available).`);

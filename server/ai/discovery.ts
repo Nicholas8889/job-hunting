@@ -703,7 +703,7 @@ export async function discoverAiClis(
   forceRefresh = false,
   options?: AiDiscoveryOptions
 ): Promise<AiDiscoveryResult> {
-  const isVercel = Boolean(process.env.VERCEL);
+  const isRemote = Boolean(process.env.VERCEL || process.env.K_SERVICE);
   const [gatewayInfo, geminiInfo, openaiInfo, codexInfo, agyInfo] = await Promise.all([
     discoverVercelGateway(forceRefresh, options),
     discoverGemini(forceRefresh, options),
@@ -712,13 +712,13 @@ export async function discoverAiClis(
     discoverAgy(forceRefresh),
   ]);
 
-  const clis: DiscoveredCliInfo[] = isVercel
+  const clis: DiscoveredCliInfo[] = isRemote
     ? [gatewayInfo, geminiInfo, openaiInfo, codexInfo, agyInfo]
     : [codexInfo, agyInfo, gatewayInfo, geminiInfo, openaiInfo];
 
   return {
     clis,
-    defaults: isVercel ? DEFAULT_VERCEL_AI_STAGES : DEFAULT_AI_STAGES,
+    defaults: isRemote ? DEFAULT_VERCEL_AI_STAGES : DEFAULT_AI_STAGES,
     checked_at: new Date().toISOString(),
   };
 }

@@ -305,12 +305,12 @@ describe('Firestore-compatible NoSQL storage, persistence & master isolation', (
     const wrappedB64 = `${b64.slice(0, 20)}\n  ${b64.slice(20)}\r\n`;
     expect(parseServiceAccountJson(wrappedB64)).toEqual(sampleSa);
 
-    // Firebase project config files match kane-d003c
+    // Firebase project config files match eastern-agency-t6t0w
     const appRoot = path.resolve(process.cwd());
     const rc = JSON.parse(fs.readFileSync(path.join(appRoot, '.firebaserc'), 'utf-8')) as {
       projects: { default: string };
     };
-    expect(rc.projects.default).toBe('kane-d003c');
+    expect(rc.projects.default).toBe('eastern-agency-t6t0w');
     const fbJson = JSON.parse(fs.readFileSync(path.join(appRoot, 'firebase.json'), 'utf-8')) as {
       firestore: { rules: string; indexes: string };
     };

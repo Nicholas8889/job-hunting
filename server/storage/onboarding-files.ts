@@ -12,7 +12,7 @@ export function getOnboardingFilesRoot(): string {
   if (process.env.JOB_HUNTING_DATA_DIR) {
     return path.join(path.dirname(path.resolve(process.env.JOB_HUNTING_DATA_DIR)), 'onboarding');
   }
-  if (process.env.VERCEL) {
+  if (process.env.VERCEL || process.env.K_SERVICE) {
     return path.join(os.tmpdir(), 'job-hunting-onboarding');
   }
   return path.join(APP_ROOT, 'data', 'onboarding');

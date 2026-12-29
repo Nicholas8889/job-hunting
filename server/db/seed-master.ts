@@ -176,7 +176,8 @@ export function loadMasterPortfolioFromDisk(jsPath: string = MASTER_PORTFOLIO_JS
 }
 
 export function getDefaultSettings(): AppSettings {
-  const baseStages = process.env.VERCEL ? DEFAULT_VERCEL_AI_STAGES : DEFAULT_AI_STAGES;
+  const baseStages =
+    process.env.VERCEL || process.env.K_SERVICE ? DEFAULT_VERCEL_AI_STAGES : DEFAULT_AI_STAGES;
   return {
     writing_style: DEFAULT_WRITING_STYLE,
     contact_preferences: DEFAULT_CONTACT_PREFERENCES,
