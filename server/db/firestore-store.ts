@@ -61,6 +61,7 @@ export class FirestoreStore implements DocumentStore {
     private readonly options?: {
       appName?: string;
       projectId?: string;
+      databaseId?: string;
       collectionPrefix?: string;
     }
   ) {
@@ -125,7 +126,15 @@ export class FirestoreStore implements DocumentStore {
       }
     }
 
-    const db = fsMod.getFirestore(app);
+    const databaseId = (
+      this.options?.databaseId ??
+      process.env.FIRESTORE_DATABASE_ID ??
+      ''
+    ).trim();
+    const db =
+      databaseId && databaseId !== '(default)'
+        ? fsMod.getFirestore(app, databaseId)
+        : fsMod.getFirestore(app);
     try {
       db.settings({ ignoreUndefinedProperties: true });
     } catch {
@@ -177,6 +186,58 @@ export class FirestoreStore implements DocumentStore {
       id: doc.id,
       data: doc.data() as T,
     }));
+  }
+
+  async queryCollection<T = Record<string, unknown>>(
+    collection: CollectionName,
+    options: import('./store.js').QueryOptions
+  ): Promise<StoreDocument<T>[]> {
+    const db = await this.getDb();
+    let query: import('firebase-admin/firestore').Query = db.collection(this.colName(collection));
+    for (const f of options.filters ?? []) {
+      query = query.where(f.field, f.op as import('firebase-admin/firestore').WhereFilterOp, f.value);
+    }
+    if (options.orderBy) {
+      query = query.orderBy(options.orderBy.field, options.orderBy.direction ?? 'asc');
+    }
+    if (options.limit && options.limit > 0) {
+      query = query.limit(options.limit);
+    }
+    const snap = await query.get();
+    return snap.docs.map((doc) => ({
+      id: doc.id,
+      data: doc.data() as T,
+    }));
+  }
+
+  async runTransaction<T>(fn: (tx: import('./store.js').TransactionContext) => Promise<T>): Promise<T> {
+    const db = await this.getDb();
+    return db.runTransaction(async (fsTx) => {
+      const tx: import('./store.js').TransactionContext = {
+        getDoc: async <D = Record<string, unknown>>(col: CollectionName, id: string) => {
+          const ref = db.collection(this.colName(col)).doc(id);
+          const snap = await fsTx.get(ref);
+          return snap.exists ? (snap.data() as D) : null;
+        },
+        setDoc: async <D = Record<string, unknown>>(col: CollectionName, id: string, data: D) => {
+          const ref = db.collection(this.colName(col)).doc(id);
+          fsTx.set(ref, cloneJson(data) as Record<string, unknown>);
+        },
+        updateDoc: async <D = Record<string, unknown>>(
+          col: CollectionName,
+          id: string,
+          patch: Partial<D>
+        ) => {
+          const ref = db.collection(this.colName(col)).doc(id);
+          fsTx.update(ref, cloneJson(patch) as Record<string, unknown>);
+        },
+        deleteDoc: async (col: CollectionName, id: string) => {
+          const ref = db.collection(this.colName(col)).doc(id);
+          fsTx.delete(ref);
+        },
+      };
+      return fn(tx);
+    });
   }
 
   async close(): Promise<void> {

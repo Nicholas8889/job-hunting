@@ -21,26 +21,39 @@ import type {
   FullPortfolioData,
   IterateFeedback,
   IterateRunRecord,
+  MasterBundle,
   MasterDocuments,
+  MasterOnboardingState,
   MasterSnapshot,
+  MasterSynthesisResult,
   MotivationLetter,
+  OnboardingSource,
+  OnboardingStatus,
   PortfolioOverrides,
   ScheduledEmailRecord,
   ScheduledEmailStatus,
   TailoredCv,
 } from '../../shared/types.js';
 import {
-  DEFAULT_AI_STAGES,
   DEFAULT_CONTACT_PREFERENCES,
   DEFAULT_WRITING_STYLE,
   FullPortfolioDataSchema,
+  MasterBundleSchema,
+  MasterOnboardingStateSchema,
+  MasterSynthesisResultSchema,
+  OnboardingSourceSchema,
   TailoredCvSchema,
 } from '../../shared/schemas.js';
 import {
   buildApplicationSlug,
   saveDocumentVersionSnapshot,
 } from '../storage/files.js';
-import { getDefaultSettings } from './seed-master.js';
+import {
+  buildDefaultOnboardingState,
+  getDefaultSettings,
+  isPopulatedMasterCv,
+  MASTER_ONBOARDING_DOC_ID,
+} from './seed-master.js';
 import { COLLECTIONS, type DocumentStore } from './store.js';
 
 function genId(prefix: string): string {
@@ -51,7 +64,12 @@ function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+type ResumeState = Pick<ApplicationRecord,
+  'stage' | 'substatus' | 'activity_text' | 'waiting_action' | 'error_stage' | 'error_message' | 'error_code'
+>;
+
 interface StoredApplicationDoc extends ApplicationRecord {
+  before_outcome?: ResumeState | null;
   master_snapshot?: MasterSnapshot | null;
 }
 
@@ -70,7 +88,7 @@ interface StoredValueDoc<T> {
 }
 
 function stripMasterSnapshot(doc: StoredApplicationDoc): ApplicationRecord {
-  const { master_snapshot: _unused, ...app } = doc;
+  const { master_snapshot: _unused, before_outcome: _previous, ...app } = doc;
   return app;
 }
 
@@ -96,6 +114,11 @@ export class JobHuntingRepo {
     );
     const defaults = getDefaultSettings();
     const saved = doc?.value ?? {};
+    const mergedStages = {
+      ...defaults.ai_stages,
+      ...(saved.ai_stages ?? {}),
+    };
+    const masterSynthesis = saved.ai_stages?.master_synthesis ?? mergedStages.write_docs;
     return {
       writing_style: saved.writing_style ?? DEFAULT_WRITING_STYLE,
       contact_preferences: saved.contact_preferences ?? DEFAULT_CONTACT_PREFERENCES,
@@ -104,8 +127,8 @@ export class JobHuntingRepo {
         ...(saved.smtp ?? {}),
       },
       ai_stages: {
-        ...defaults.ai_stages,
-        ...(saved.ai_stages ?? {}),
+        ...mergedStages,
+        master_synthesis: masterSynthesis,
       },
       ai_api_keys: {
         ...defaults.ai_api_keys,
@@ -122,6 +145,13 @@ export class JobHuntingRepo {
     ai_api_keys?: Partial<AppSettings['ai_api_keys']>;
   }): Promise<AppSettings> {
     const current = await this.getSettings();
+    const nextAiStages = {
+      ...current.ai_stages,
+      ...(patch.ai_stages ?? {}),
+    };
+    if (!nextAiStages.master_synthesis) {
+      nextAiStages.master_synthesis = nextAiStages.write_docs;
+    }
     const merged: AppSettings = {
       writing_style: patch.writing_style ?? current.writing_style,
       contact_preferences: patch.contact_preferences ?? current.contact_preferences,
@@ -129,10 +159,7 @@ export class JobHuntingRepo {
         ...current.smtp,
         ...(patch.smtp ?? {}),
       },
-      ai_stages: {
-        ...current.ai_stages,
-        ...(patch.ai_stages ?? {}),
-      },
+      ai_stages: nextAiStages,
       ai_api_keys: {
         ...current.ai_api_keys,
         ...(patch.ai_api_keys ?? {}),
@@ -161,9 +188,9 @@ export class JobHuntingRepo {
     const portfolioDoc = map.get('master_portfolio');
 
     const latestUpdated =
-      docs
-        .map((d) => d.data.updated_at)
-        .filter(Boolean)
+      [cvDoc, mdDoc, portfolioDoc]
+        .map((d) => d?.updated_at)
+        .filter((ts): ts is string => Boolean(ts))
         .sort()
         .at(-1) ?? new Date().toISOString();
 
@@ -231,6 +258,184 @@ export class JobHuntingRepo {
     }
 
     return this.getMasterDocuments();
+  }
+
+  /* ------------------------------------------------------------------------
+   * Master Onboarding (stored in master_documents / 'master_onboarding')
+   * ------------------------------------------------------------------------ */
+
+  async getMasterBundle(): Promise<MasterBundle> {
+    const master = await this.getMasterDocuments();
+    return MasterBundleSchema.parse({
+      schema_version: 1,
+      master_cv: cloneJson(master.master_cv),
+      master_fact_bank: master.master_fact_bank,
+      master_portfolio: cloneJson(master.master_portfolio),
+    });
+  }
+
+  async getOnboardingState(): Promise<MasterOnboardingState> {
+    const doc = await this.store.getDoc<StoredValueDoc<unknown>>(
+      COLLECTIONS.masterDocuments,
+      MASTER_ONBOARDING_DOC_ID
+    );
+    if (!doc) {
+      return buildDefaultOnboardingState(this.store);
+    }
+    return MasterOnboardingStateSchema.parse(doc.value);
+  }
+
+  async saveOnboardingState(state: MasterOnboardingState): Promise<MasterOnboardingState> {
+    const validated = MasterOnboardingStateSchema.parse({
+      ...state,
+      updated_at: state.updated_at || new Date().toISOString(),
+    });
+    await this.store.setDoc<StoredValueDoc<MasterOnboardingState>>(
+      COLLECTIONS.masterDocuments,
+      MASTER_ONBOARDING_DOC_ID,
+      {
+        value: validated,
+        updated_at: validated.updated_at,
+      }
+    );
+    return validated;
+  }
+
+  async updateOnboardingState(
+    patch: Partial<MasterOnboardingState>
+  ): Promise<MasterOnboardingState> {
+    const current = await this.getOnboardingState();
+    const next: MasterOnboardingState = {
+      status: patch.status ?? current.status,
+      sources: patch.sources ?? current.sources,
+      draft: patch.draft !== undefined ? patch.draft : current.draft,
+      error_message: patch.error_message !== undefined ? patch.error_message : current.error_message,
+      activity_text: patch.activity_text !== undefined ? patch.activity_text : current.activity_text,
+      active_job_id: patch.active_job_id !== undefined ? patch.active_job_id : current.active_job_id,
+      active_device_id: patch.active_device_id !== undefined ? patch.active_device_id : current.active_device_id,
+      active_device_name: patch.active_device_name !== undefined ? patch.active_device_name : current.active_device_name,
+      queued_at: patch.queued_at !== undefined ? patch.queued_at : current.queued_at,
+      finalized_at: patch.finalized_at !== undefined ? patch.finalized_at : current.finalized_at,
+      updated_at: new Date().toISOString(),
+    };
+    return this.saveOnboardingState(next);
+  }
+
+  async addOnboardingSource(source: OnboardingSource): Promise<MasterOnboardingState> {
+    const validated = OnboardingSourceSchema.parse(source);
+    const current = await this.getOnboardingState();
+    const sources = [...current.sources.filter((s) => s.id !== validated.id), validated];
+    return this.updateOnboardingState({
+      sources,
+      error_message: null,
+    });
+  }
+
+  async removeOnboardingSource(
+    sourceId: string
+  ): Promise<{ removed: OnboardingSource | null; state: MasterOnboardingState }> {
+    const current = await this.getOnboardingState();
+    const removed = current.sources.find((s) => s.id === sourceId) ?? null;
+    if (!removed) {
+      return { removed: null, state: current };
+    }
+    const sources = current.sources.filter((s) => s.id !== sourceId);
+    const state = await this.updateOnboardingState({ sources });
+    return { removed, state };
+  }
+
+  async saveOnboardingDraft(
+    draft: MasterSynthesisResult,
+    status?: OnboardingStatus
+  ): Promise<MasterOnboardingState> {
+    const validated = MasterSynthesisResultSchema.parse(draft);
+    return this.updateOnboardingState({
+      draft: validated,
+      status: status ?? 'reviewing',
+      error_message: null,
+      activity_text: null,
+    });
+  }
+
+  async finalizeOnboarding(bundle?: MasterBundle): Promise<MasterOnboardingState> {
+    const current = await this.getOnboardingState();
+    const now = new Date().toISOString();
+
+    let targetBundle: MasterBundle;
+    let nextDraft: MasterSynthesisResult | null = current.draft;
+    if (bundle) {
+      targetBundle = MasterBundleSchema.parse(bundle);
+      nextDraft = MasterSynthesisResultSchema.parse({
+        master_cv: cloneJson(targetBundle.master_cv),
+        master_fact_bank: targetBundle.master_fact_bank,
+        master_portfolio: cloneJson(targetBundle.master_portfolio),
+        conflicts: [],
+        missing_info: [],
+      });
+    } else if (current.draft) {
+      targetBundle = MasterBundleSchema.parse({
+        schema_version: 1,
+        master_cv: cloneJson(current.draft.master_cv),
+        master_fact_bank: current.draft.master_fact_bank,
+        master_portfolio: cloneJson(current.draft.master_portfolio),
+      });
+    } else {
+      throw new Error('No onboarding draft or master bundle available to finalize');
+    }
+
+    await this.updateMasterDocuments({
+      master_cv: targetBundle.master_cv,
+      master_fact_bank: targetBundle.master_fact_bank,
+      master_portfolio: targetBundle.master_portfolio,
+    });
+
+    return this.updateOnboardingState({
+      status: 'ready',
+      draft: nextDraft,
+      finalized_at: now,
+      error_message: null,
+      activity_text: null,
+    });
+  }
+
+  async reopenOnboarding(): Promise<MasterOnboardingState> {
+    const current = await this.getOnboardingState();
+    let draft = current.draft;
+    if (!draft) {
+      const master = await this.getMasterDocuments();
+      const hasMasterContent =
+        isPopulatedMasterCv(master.master_cv) ||
+        master.master_fact_bank.trim().length > 0 ||
+        Object.keys(master.master_portfolio.slides ?? {}).length > 1;
+      if (hasMasterContent) {
+        draft = MasterSynthesisResultSchema.parse({
+          master_cv: cloneJson(master.master_cv),
+          master_fact_bank: master.master_fact_bank,
+          master_portfolio: cloneJson(master.master_portfolio),
+          conflicts: [],
+          missing_info: [],
+        });
+      }
+    }
+    const status: OnboardingStatus =
+      current.sources.length > 0 || draft ? 'reviewing' : 'not_started';
+    return this.updateOnboardingState({
+      draft,
+      status,
+      error_message: null,
+      activity_text: null,
+    });
+  }
+
+  async skipOnboarding(): Promise<MasterOnboardingState> {
+    const current = await this.getOnboardingState();
+    const now = new Date().toISOString();
+    return this.updateOnboardingState({
+      status: 'ready',
+      finalized_at: current.finalized_at ?? now,
+      error_message: null,
+      activity_text: null,
+    });
   }
 
   /* ------------------------------------------------------------------------
@@ -324,6 +529,7 @@ export class JobHuntingRepo {
       screenshot_path?: string | null;
       stage?: ApplicationStage;
       outcome?: ApplicationOutcome | null;
+      before_outcome?: ResumeState | null;
       interview_skipped?: boolean;
       substatus?: ApplicationSubstatus;
       activity_text?: string | null;
@@ -336,6 +542,11 @@ export class JobHuntingRepo {
       applied_at?: string | null;
       applied_cv_version?: number | null;
       applied_portfolio_version?: number | null;
+      active_job_id?: string | null;
+      active_device_id?: string | null;
+      active_device_name?: string | null;
+      queued_at?: string | null;
+      screenshot_storage_key?: string | null;
     }
   ): Promise<ApplicationRecord> {
     const cleanPatch: Partial<StoredApplicationDoc> = {
@@ -347,6 +558,7 @@ export class JobHuntingRepo {
     if (patch.screenshot_path !== undefined) cleanPatch.screenshot_path = patch.screenshot_path;
     if (patch.stage !== undefined) cleanPatch.stage = patch.stage;
     if (patch.outcome !== undefined) cleanPatch.outcome = patch.outcome;
+    if (patch.before_outcome !== undefined) cleanPatch.before_outcome = patch.before_outcome;
     if (patch.interview_skipped !== undefined) cleanPatch.interview_skipped = patch.interview_skipped;
     if (patch.substatus !== undefined) cleanPatch.substatus = patch.substatus;
     if (patch.activity_text !== undefined) cleanPatch.activity_text = patch.activity_text;
@@ -361,11 +573,22 @@ export class JobHuntingRepo {
     if (patch.applied_portfolio_version !== undefined) {
       cleanPatch.applied_portfolio_version = patch.applied_portfolio_version;
     }
+    if (patch.active_job_id !== undefined) cleanPatch.active_job_id = patch.active_job_id;
+    if (patch.active_device_id !== undefined) cleanPatch.active_device_id = patch.active_device_id;
+    if (patch.active_device_name !== undefined) cleanPatch.active_device_name = patch.active_device_name;
+    if (patch.queued_at !== undefined) cleanPatch.queued_at = patch.queued_at;
+    if (patch.screenshot_storage_key !== undefined) {
+      cleanPatch.screenshot_storage_key = patch.screenshot_storage_key;
+    }
 
     await this.store.updateDoc<StoredApplicationDoc>(COLLECTIONS.applications, id, cleanPatch);
     const updated = await this.getApplication(id);
     if (!updated) throw new Error('Application not found');
     return updated;
+  }
+
+  getStore(): DocumentStore {
+    return this.store;
   }
 
   async deleteApplication(id: string): Promise<boolean> {
@@ -436,24 +659,36 @@ export class JobHuntingRepo {
 
   async updateManualStatus(
     id: string,
-    stage: 'interview' | 'outcome',
+    stage: 'interview' | 'outcome' | 'ongoing',
     outcome?: ApplicationOutcome | null
   ): Promise<ApplicationRecord> {
-    const existing = await this.getApplication(id);
-    if (!existing) {
-      throw new Error('Application not found');
-    }
+    const existing = await this.store.getDoc<StoredApplicationDoc>(COLLECTIONS.applications, id);
+    if (!existing) throw new Error('Application not found');
+    if (existing.substatus === 'running') throw new Error('Tunggu proses AI selesai.');
 
-    if (stage === 'interview') {
+    const idle = {
+      substatus: 'idle' as const, activity_text: null, waiting_action: null,
+      error_stage: null, error_message: null, error_code: null,
+    };
+    if (stage !== 'outcome') {
+      if (stage === 'ongoing' && !existing.outcome) return stripMasterSnapshot(existing);
+      let resume: ResumeState = { ...idle, stage: 'interview' };
+      if (stage === 'ongoing') {
+        if (existing.before_outcome) {
+          resume = existing.before_outcome;
+        } else {
+          // Old records predate the snapshot. Only infer interviews from explicit history.
+          const logs = await this.listActivityLogs(id);
+          if (!logs.some(log => log.message === 'Status diubah ke Interview')) {
+            resume.stage = existing.applied_at ? 'applied' : existing.job_data ? 'review' : 'prepare';
+          }
+        }
+        if (existing.applied_at && resume.stage !== 'interview') resume = { ...idle, stage: 'applied' };
+      }
       const app = await this.updateApplication(id, {
-        stage: 'interview',
-        outcome: null,
-        interview_skipped: false,
-        substatus: 'idle',
-        activity_text: null,
-        waiting_action: null,
+        ...resume, outcome: null, before_outcome: null, interview_skipped: false,
       });
-      await this.addActivityLog(id, 'Status diubah ke Interview');
+      await this.addActivityLog(id, stage === 'interview' ? 'Status diubah ke Interview' : 'Lamaran dibuka kembali');
       return app;
     }
 
@@ -461,18 +696,17 @@ export class JobHuntingRepo {
       throw new Error('Outcome (accepted or rejected) is required when stage is outcome');
     }
 
-    const skippedInterview =
-      outcome === 'rejected' && existing.stage !== 'interview' && existing.stage !== 'outcome'
-        ? true
-        : existing.interview_skipped;
-
+    const { substatus, activity_text, waiting_action, error_stage, error_message, error_code } = existing;
+    const previous = existing.stage === 'outcome' ? existing.before_outcome ?? null : {
+      stage: existing.stage, substatus, activity_text, waiting_action, error_stage, error_message, error_code,
+    };
     const app = await this.updateApplication(id, {
+      ...idle,
       stage: 'outcome',
       outcome,
-      interview_skipped: skippedInterview,
-      substatus: 'idle',
-      activity_text: null,
-      waiting_action: null,
+      before_outcome: previous,
+      interview_skipped: outcome === 'rejected' &&
+        (previous ? previous.stage !== 'interview' : existing.interview_skipped),
     });
     await this.addActivityLog(
       id,
@@ -551,7 +785,7 @@ export class JobHuntingRepo {
 
     await this.store.setDoc<DocumentVersionRecord<T>>(COLLECTIONS.documentVersions, id, doc);
 
-    if (params.persistToDisk !== false && !process.env.VERCEL) {
+    if (params.persistToDisk !== false && !process.env.VERCEL && !process.env.K_SERVICE) {
       try {
         saveDocumentVersionSnapshot(app.slug, params.doc_type, versionNum, params.content);
       } catch {
@@ -807,6 +1041,7 @@ export class JobHuntingRepo {
   async saveFollowUpDraft(params: {
     application_id: string;
     contact_id: string | null;
+    to_email?: string | null;
     drafts: FollowUpDrafts;
   }): Promise<FollowUpDraftRecord> {
     const now = new Date().toISOString();
@@ -815,6 +1050,11 @@ export class JobHuntingRepo {
       id: existing?.id ?? genId('drf'),
       application_id: params.application_id,
       contact_id: params.contact_id,
+      ...(params.to_email !== undefined
+        ? { to_email: params.to_email }
+        : existing?.contact_id === params.contact_id && existing.to_email !== undefined
+          ? { to_email: existing.to_email }
+          : {}),
       email_subject: params.drafts.email_subject,
       email_body: params.drafts.email_body,
       linkedin_message: params.drafts.linkedin_message,

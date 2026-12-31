@@ -170,6 +170,21 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Companion bridge pairing codes (one-time Device Code Flow, server-only)
+    match /jh_agent_pair_codes/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Companion bridge paired devices & SHA-256 token hashes (server-only)
+    match /jh_agent_devices/{docId=**} {
+      allow read, write: if false;
+    }
+
+    // Companion bridge outbound AI job queue (server-only)
+    match /jh_agent_jobs/{docId=**} {
+      allow read, write: if false;
+    }
+
     // -------------------------------------------------------------------------
     // Default-Deny Fallback
     // -------------------------------------------------------------------------

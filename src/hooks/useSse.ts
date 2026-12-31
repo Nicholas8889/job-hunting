@@ -70,6 +70,8 @@ export function useSse(
         'followup:updated',
         'email:updated',
         'activity:added',
+        'onboarding:updated',
+        'companion:updated',
       ];
       for (const name of names) {
         source.addEventListener(name, handleData);

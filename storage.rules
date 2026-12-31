@@ -1,0 +1,13 @@
+// Shared Firebase project (`kane-d003c`): merge the `jh/**` block into Kane's
+// existing storage.rules instead of overwriting root rules blindly.
+// All Job Hunting files/screenshots/onboarding blobs are accessed strictly
+// server-side via Firebase Admin SDK and short-lived V4 signed URLs.
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /jh/{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

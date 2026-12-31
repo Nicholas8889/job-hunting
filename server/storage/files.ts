@@ -33,7 +33,7 @@ export function getApplicationsRoot(): string {
   if (process.env.JOB_HUNTING_APPS_DIR) {
     return process.env.JOB_HUNTING_APPS_DIR;
   }
-  if (process.env.VERCEL) {
+  if (process.env.VERCEL || process.env.K_SERVICE) {
     return path.join(os.tmpdir(), 'job-hunting-applications');
   }
   return APPLICATIONS_ROOT;

@@ -25,6 +25,24 @@ describe('Auth gate & 10-failed-attempts -> 1-hour lockout', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('opens the local workspace without an account and rejects foreign browser origins', async () => {
+    const store = openStore({ driver: 'local', rootDir: tmpDir });
+    const { app } = await createApp({ store, localWorkspace: true, serveStaticFiles: false });
+    const host = '127.0.0.1:3456';
+    const headers = { host, origin: 'http://' + host };
+    try {
+      expect(await (await app.request('/api/auth/status', { headers })).json()).toEqual({ localWorkspace: true });
+      expect((await app.request('/api/auth/setup', { method: 'POST', headers })).status).toBe(404);
+      expect((await app.request('/api/applications', { headers })).status).toBe(200);
+      for (const foreign of [{ host: 'other.example' }, { host, origin: 'https://other.example' },
+        { host, origin: 'http://127.0.0.1:4567' }, { host, 'sec-fetch-site': 'cross-site' }]) {
+        expect((await app.request('/api/settings', { headers: foreign })).status).toBe(403);
+      }
+    } finally {
+      await store.close();
+    }
+  });
+
   it('blocks unauthenticated access to protected endpoints with 401', async () => {
     const store = openStore({ driver: 'local', rootDir: tmpDir });
     const { app } = await createApp({ store, serveStaticFiles: false });

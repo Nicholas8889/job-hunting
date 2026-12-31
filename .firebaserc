@@ -1,5 +1,6 @@
 {
   "projects": {
-    "default": "kane-d003c"
+    "default": "eastern-agency-t6t0w",
+    "production": "eastern-agency-t6t0w"
   }
 }

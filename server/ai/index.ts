@@ -23,6 +23,7 @@ import {
   buildExtractJobFromTextPrompt,
   buildFollowUpDraftsPrompt,
   buildIteratePrompt,
+  buildMasterSynthesisPrompt,
   buildMotivationLetterPrompt,
   buildWriteDocsPrompt,
   FACT_ANCHORING_GUARD,
@@ -54,6 +55,18 @@ import {
   runMotivationLetter,
   retryFailedStage,
 } from './pipeline.js';
+import {
+  buildChatGptEditPrompt,
+  buildChatGptFixPrompt,
+  computeMasterBundleDiff,
+  parseAndValidateChatGptImport,
+  runMasterSynthesis,
+} from './onboarding.js';
+import {
+  MAX_SOURCE_TEXT_CHARS,
+  parseOnboardingFileSource,
+  parseOnboardingTextOrUrlSource,
+} from './source-parser.js';
 
 // Compile-time guarantee that server/ai/index.ts implements AiEngineModule exactly
 export const aiEngine: AiEngineModule = {
@@ -116,8 +129,18 @@ export {
   buildApplyRevisionPrompt,
   buildContactResearchPrompt,
   buildFollowUpDraftsPrompt,
+  buildMasterSynthesisPrompt,
   // Intake helper
   fetchJobUrl,
+  // Onboarding & source parser helpers
+  MAX_SOURCE_TEXT_CHARS,
+  parseOnboardingFileSource,
+  parseOnboardingTextOrUrlSource,
+  runMasterSynthesis,
+  computeMasterBundleDiff,
+  buildChatGptEditPrompt,
+  buildChatGptFixPrompt,
+  parseAndValidateChatGptImport,
 };
 
 export type { AiRunnerFn, AiStageRequest, AiStageResult, HttpAiCli, HttpChatRequestSpec, HttpProviderCredentials, LocalAiCli };

@@ -5,6 +5,7 @@ import { ApiError, api } from '../lib/api';
 
 interface AuthGateProps {
   status: AuthStatusResponse;
+  bannerMessage?: string | null;
   onAuthenticated: (res: AuthResponse) => void;
   onRefreshStatus: () => Promise<void>;
 }
@@ -26,7 +27,7 @@ function computeRemainingSeconds(rateLimit: AuthRateLimitState): number {
   return Math.max(0, rateLimit.retry_after_seconds || 0);
 }
 
-export function AuthGate({ status, onAuthenticated, onRefreshStatus }: AuthGateProps) {
+export function AuthGate({ status, bannerMessage, onAuthenticated, onRefreshStatus }: AuthGateProps) {
   const isSetup = !status.initialized;
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -162,13 +163,14 @@ export function AuthGate({ status, onAuthenticated, onRefreshStatus }: AuthGateP
         alignItems: 'center',
         justifyContent: 'center',
         padding: 24,
-        background: 'var(--bg)',
+        background: 'var(--paper)',
       }}
     >
       <div
         style={{
           width: '100%',
-          maxWidth: 420,
+          maxWidth: 440,
+          boxShadow: '7px 7px 0 var(--ink)',
           border: '2px solid var(--border-strong)',
           borderRadius: 'var(--radius-xs)',
           background: 'var(--bg)',
@@ -178,7 +180,7 @@ export function AuthGate({ status, onAuthenticated, onRefreshStatus }: AuthGateP
           style={{
             padding: '22px 24px 18px',
             borderBottom: '1.5px solid var(--border-strong)',
-            background: 'var(--bg-subtle)',
+            background: 'var(--yellow)',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 10 }}>
@@ -190,15 +192,20 @@ export function AuthGate({ status, onAuthenticated, onRefreshStatus }: AuthGateP
               Job Hunting Workspace
             </span>
           </div>
-          <h1 className="font-display" style={{ fontSize: 28, fontWeight: 600, lineHeight: 1.15 }}>
-            {isSetup ? 'Setup Akun Awal' : 'Masuk'}
+          <h1 className="font-display" style={{ fontSize: 34, fontWeight: 900, lineHeight: 1.15 }}>
+            {isSetup ? 'Buat akun lokal' : 'Masuk'}
           </h1>
           <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--ink-secondary)' }}>
             {isSetup
-              ? 'Buat akun lokal pertama untuk melindungi daftar lamaran, dokumen, dan jadwal follow-up Anda.'
+              ? 'Buat akun lokal pertama untuk melindungi daftar lamaran, dokumen, dan draft follow-up Anda.'
               : 'Masukkan username atau email dan password untuk membuka workspace lamaran Anda.'}
           </p>
         </div>
+        {bannerMessage && (
+          <div className="banner banner-info" style={{ margin: '14px 24px 0', fontSize: 12.5 }}>
+            {bannerMessage}
+          </div>
+        )}
 
         <form
           onSubmit={handleSubmit}

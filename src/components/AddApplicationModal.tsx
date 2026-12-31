@@ -1,10 +1,25 @@
 import React, { useRef, useState } from 'react';
 import { ImagePlus, Link2, Upload, X } from 'lucide-react';
-import type { AiDiscoveryResult, AiStageConfig, AppSettings } from '@shared/types';
+import type { AiDiscoveryResult, AiStageConfig, ApplicationRecord, AppSettings } from '@shared/types';
 import { DEFAULT_AI_STAGES } from '@shared/schemas';
 import { AiOverridePicker } from './AiOverridePicker';
 
+function jobLinkKey(value: string) {
+  try {
+    const url = new URL(value);
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(utm_|trk$|trackingId$|refId$)/i.test(key)) url.searchParams.delete(key);
+    }
+    url.searchParams.sort();
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
 interface AddApplicationModalProps {
+  applications: ApplicationRecord[];
+  onOpenExisting: (app: ApplicationRecord) => void;
   settings: AppSettings | null;
   discovery: AiDiscoveryResult | null;
   onClose: () => void;
@@ -17,6 +32,8 @@ interface AddApplicationModalProps {
 }
 
 export function AddApplicationModal({
+  applications,
+  onOpenExisting,
   settings,
   discovery,
   onClose,
@@ -31,6 +48,10 @@ export function AddApplicationModal({
   const [error, setError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
+  const linkKey = sourceType === 'link' && jobLinkKey(sourceUrl);
+  const existing = linkKey && applications.find(app =>
+    app.source_type === 'link' && jobLinkKey(app.source_value) === linkKey
+  );
   const defaultConfig = settings?.ai_stages.extract_research ?? DEFAULT_AI_STAGES.extract_research;
 
   const handleFile = (file: File | null) => {
@@ -165,6 +186,15 @@ export function AddApplicationModal({
               <p style={{ margin: '6px 0 0', fontSize: 11.5, color: 'var(--ink-muted)' }}>
                 Jika halaman terhalang login, Anda dapat mengunggah screenshot pada baris yang sama.
               </p>
+              {existing && (
+                <div role="status" className="banner banner-info" style={{ marginTop: 10 }}>
+                  Link ini sudah ada di <strong>{existing.role_title} · {existing.company_name}</strong>.
+                  <button className="btn-secondary btn-sm" type="button" disabled={submitting}
+                    onClick={() => onOpenExisting(existing)} style={{ marginLeft: 8 }}>
+                    Buka lamaran
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div>
@@ -242,7 +272,7 @@ export function AddApplicationModal({
             Batal
           </button>
           <button type="submit" className="btn-primary" disabled={submitting}>
-            {submitting ? 'Mengirim…' : 'Submit'}
+            {submitting ? 'Mengirim…' : existing ? 'Tetap tambahkan' : 'Submit'}
           </button>
         </div>
       </form>

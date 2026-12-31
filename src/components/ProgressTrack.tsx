@@ -1,7 +1,7 @@
 import { Check } from 'lucide-react';
 import type { ApplicationRecord, ApplicationStage } from '@shared/types';
 
-const STAGES: { key: ApplicationStage; label: string }[] = [
+export const STAGES: { key: ApplicationStage; label: string }[] = [
   { key: 'prepare', label: 'Siapkan' },
   { key: 'review', label: 'Review' },
   { key: 'ready', label: 'Siap' },
@@ -44,11 +44,19 @@ export function ProgressTrack({ application, compact = false }: ProgressTrackPro
       sublineText = 'Link terhalang login · Unggah screenshot';
     } else if (application.error_code === 'model_unavailable') {
       sublineText = 'Model tidak tersedia · Pilih model lain';
+    } else if (application.error_code === 'agent_offline' || application.error_code === 'agent_timeout') {
+      sublineText = 'Laptop tidak merespons · Coba lagi atau ganti ke Cloud AI';
     } else if (application.error_code === 'unreadable') {
       sublineText = 'Input tidak terbaca · Ganti sumber atau retry';
     } else {
       sublineText = application.error_message || 'Kendala pada tahap ini · Retry tersedia';
     }
+  } else if (application.substatus === 'waiting_agent') {
+    sublineClass = application.active_device_name ? 'is-running' : 'is-waiting';
+    dotClass = application.active_device_name ? 'dot-live' : 'dot-waiting';
+    sublineText = application.active_device_name
+      ? `Dijalankan di ${application.active_device_name}…`
+      : application.activity_text || 'Menunggu laptop terhubung…';
   } else if (application.substatus === 'running') {
     sublineClass = 'is-running';
     dotClass = 'dot-live';
@@ -95,7 +103,7 @@ export function ProgressTrack({ application, compact = false }: ProgressTrackPro
           return (
             <div
               key={step.key}
-              style={{ display: 'inline-flex', alignItems: 'center' }}
+              className="progress-node"
               role="listitem"
               aria-current={isActive ? 'step' : undefined}
             >

@@ -1,5 +1,19 @@
 import type { z } from 'zod';
 import type {
+  AddOnboardingTextSourceSchema,
+  AgentCliCapabilitySchema,
+  AgentDeviceCapabilitiesSchema,
+  AgentJobAssetSchema,
+  AgentJobLogRequestSchema,
+  AgentJobResultRequestSchema,
+  AgentJobsNextRequestSchema,
+  AgentJobStageSchema,
+  AgentJobStatusSchema,
+  AgentModelInfoSchema,
+  AgentOsSchema,
+  AgentPairApproveRequestSchema,
+  AgentPairInitRequestSchema,
+  AgentPairPollRequestSchema,
   AiApiKeysSchema,
   AiCliSchema,
   AiStageConfigMapSchema,
@@ -20,8 +34,17 @@ import type {
   FeedbackSuggestionSchema,
   FollowUpDraftsSchema,
   FullPortfolioDataSchema,
+  ImportOnboardingRequestSchema,
   IterateFeedbackSchema,
+  MasterBundleSchema,
+  MasterConflictSchema,
+  MasterOnboardingStateSchema,
+  MasterSynthesisResultSchema,
   MotivationLetterSchema,
+  OnboardingInputKindSchema,
+  OnboardingSourceSchema,
+  OnboardingSourceTypeSchema,
+  OnboardingStatusSchema,
   PortfolioOverridesSchema,
   ScheduledEmailStatusSchema,
   SlideKeySchema,
@@ -29,6 +52,7 @@ import type {
   SourceTypeSchema,
   TailoredCvSchema,
   TailoredDocsResultSchema,
+  UpdateOnboardingDraftSchema,
 } from './schemas.js';
 
 /* --------------------------------------------------------------------------
@@ -67,6 +91,18 @@ export type AiStageConfigMap = z.infer<typeof AiStageConfigMapSchema>;
 export type SmtpSettings = z.infer<typeof SmtpSettingsSchema>;
 export type AppSettings = z.infer<typeof AppSettingsSchema>;
 
+export type OnboardingStatus = z.infer<typeof OnboardingStatusSchema>;
+export type OnboardingSourceType = z.infer<typeof OnboardingSourceTypeSchema>;
+export type OnboardingInputKind = z.infer<typeof OnboardingInputKindSchema>;
+export type OnboardingSource = z.infer<typeof OnboardingSourceSchema>;
+export type MasterConflict = z.infer<typeof MasterConflictSchema>;
+export type MasterSynthesisResult = z.infer<typeof MasterSynthesisResultSchema>;
+export type MasterBundle = z.infer<typeof MasterBundleSchema>;
+export type MasterOnboardingState = z.infer<typeof MasterOnboardingStateSchema>;
+export type ImportOnboardingRequest = z.infer<typeof ImportOnboardingRequestSchema>;
+export type UpdateOnboardingDraft = z.infer<typeof UpdateOnboardingDraftSchema>;
+export type AddOnboardingTextSource = z.infer<typeof AddOnboardingTextSourceSchema>;
+
 /* --------------------------------------------------------------------------
  * Domain Entities (DB / API responses)
  * -------------------------------------------------------------------------- */
@@ -93,6 +129,11 @@ export interface ApplicationRecord {
   applied_at: string | null;
   applied_cv_version: number | null;
   applied_portfolio_version: number | null;
+  active_job_id?: string | null;
+  active_device_id?: string | null;
+  active_device_name?: string | null;
+  queued_at?: string | null;
+  screenshot_storage_key?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -147,6 +188,7 @@ export interface FollowUpDraftRecord {
   id: string;
   application_id: string;
   contact_id: string | null;
+  to_email?: string | null;
   email_subject: string;
   email_body: string;
   linkedin_message: string;
@@ -186,6 +228,35 @@ export interface MasterSnapshot {
   master_cv: TailoredCv;
   master_fact_bank: string;
   master_portfolio: FullPortfolioData;
+}
+
+export interface MasterBundleDiff {
+  name_changed: boolean;
+  old_name: string;
+  new_name: string;
+  summary_changed: boolean;
+  experience_before: number;
+  experience_after: number;
+  projects_before: number;
+  projects_after: number;
+  education_before: number;
+  education_after: number;
+  skills_before: number;
+  skills_after: number;
+  slides_before: number;
+  slides_after: number;
+  fact_bank_chars_before: number;
+  fact_bank_chars_after: number;
+  notes: string[];
+}
+
+export interface ChatGptImportResult {
+  valid: boolean;
+  applied: boolean;
+  errors: Array<{ path: string; message: string }>;
+  bundle: MasterBundle | null;
+  diff: MasterBundleDiff | null;
+  fix_prompt: string | null;
 }
 
 export interface ApplicationDetailResponse {
@@ -248,7 +319,143 @@ export type SseEventType =
   | 'followup:updated'
   | 'email:updated'
   | 'activity:added'
+  | 'onboarding:updated'
+  | 'companion:updated'
   | 'connected';
+
+/* --------------------------------------------------------------------------
+ * Local Go Companion Bridge Types (/api/agent/*)
+ * -------------------------------------------------------------------------- */
+
+export type AgentOs = z.infer<typeof AgentOsSchema>;
+export type AgentModelInfo = z.infer<typeof AgentModelInfoSchema>;
+export type AgentCliCapability = z.infer<typeof AgentCliCapabilitySchema>;
+export type AgentDeviceCapabilities = z.infer<typeof AgentDeviceCapabilitiesSchema>;
+export type AgentPairInitRequest = z.infer<typeof AgentPairInitRequestSchema>;
+export type AgentPairApproveRequest = z.infer<typeof AgentPairApproveRequestSchema>;
+export type AgentPairPollRequest = z.infer<typeof AgentPairPollRequestSchema>;
+export type AgentJobStage = z.infer<typeof AgentJobStageSchema>;
+export type AgentJobStatus = z.infer<typeof AgentJobStatusSchema>;
+export type AgentJobAsset = z.infer<typeof AgentJobAssetSchema>;
+export type AgentJobsNextRequest = z.infer<typeof AgentJobsNextRequestSchema>;
+export type AgentJobLogRequest = z.infer<typeof AgentJobLogRequestSchema>;
+export type AgentJobResultRequest = z.infer<typeof AgentJobResultRequestSchema>;
+
+export interface AgentPairCodeDoc {
+  id: string;
+  user_id: string | null;
+  user_code_hash: string;
+  device_name: string;
+  os: AgentOs;
+  arch: string;
+  bridge_version: string;
+  clis_preview: Array<'codex' | 'agy' | 'chrome'>;
+  origin_ip_hash: string;
+  masked_ip: string | null;
+  status: 'pending' | 'approved' | 'denied' | 'consumed' | 'expired';
+  device_id: string | null;
+  attempts: number;
+  created_at: string;
+  expires_at: string;
+  approved_at: string | null;
+  consumed_at: string | null;
+}
+
+export interface AgentDeviceDoc {
+  id: string;
+  user_id: string;
+  device_name: string;
+  os: AgentOs;
+  arch: string;
+  bridge_version: string;
+  token_hash: string;
+  capabilities: AgentDeviceCapabilities;
+  capabilities_hash?: string | null;
+  status: 'active' | 'revoked';
+  last_seen_at: string;
+  paired_at: string;
+  revoked_at: string | null;
+}
+
+export interface AgentDevicePublic {
+  id: string;
+  device_name: string;
+  os: AgentOs;
+  arch: string;
+  bridge_version: string;
+  capabilities: AgentDeviceCapabilities;
+  status: 'active' | 'revoked';
+  online: boolean;
+  stale: boolean;
+  last_seen_at: string;
+  paired_at: string;
+  revoked_at: string | null;
+}
+
+export interface AgentPairInspectResponse {
+  device_name: string;
+  os: AgentOs;
+  arch: string;
+  bridge_version: string;
+  clis_preview: Array<'codex' | 'agy' | 'chrome'>;
+  masked_ip: string | null;
+  status: 'pending' | 'approved' | 'denied' | 'consumed' | 'expired';
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AgentJobPayload {
+  prompt: string;
+  schema_name: string;
+  schema_json: Record<string, unknown>;
+  record_string_paths?: string[][];
+  web_search: boolean;
+  timeout_ms: number;
+  assets: AgentJobAsset[];
+  context_meta?: Record<string, unknown>;
+}
+
+export interface AgentJobDoc {
+  id: string;
+  user_id: string;
+  target_kind: 'application' | 'onboarding';
+  application_id: string | null;
+  stage: AgentJobStage;
+  pipeline_chain: AgentJobStage[];
+  ai_config: { cli: 'codex' | 'agy'; model: string };
+  status: AgentJobStatus;
+  target_device_id: string | null;
+  claimed_by_device_id: string | null;
+  claimed_by_device_name: string | null;
+  claim_token_hash: string | null;
+  lease_expires_at: string | null;
+  attempt: number;
+  max_attempts: number;
+  payload: AgentJobPayload;
+  progress_text: string | null;
+  last_log_seq: number;
+  result_inline: Record<string, unknown> | null;
+  result_storage_key: string | null;
+  error_code: ErrorCode | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  claimed_at: string | null;
+  completed_at: string | null;
+  cancel_requested_at: string | null;
+}
+
+export interface AgentJobDispatch {
+  id: string;
+  claim_token: string;
+  target_kind: 'application' | 'onboarding';
+  stage: AgentJobStage;
+  ai_config: { cli: 'codex' | 'agy'; model: string };
+  payload: Omit<AgentJobPayload, 'assets'> & {
+    assets: Array<AgentJobAsset & { download_url: string }>;
+  };
+  lease_expires_at: string;
+}
 
 export interface SseEventMessage<T = unknown> {
   type: SseEventType;

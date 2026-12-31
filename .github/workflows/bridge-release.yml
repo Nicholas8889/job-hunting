@@ -1,0 +1,58 @@
+name: Release Go Companion Bridge
+
+on:
+  push:
+    tags:
+      - 'bridge-v*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: bridge-go/go.sum
+
+      - name: Run Go tests
+        working-directory: bridge-go
+        run: go test ./...
+
+      - name: Cross-compile 5 platform binaries (CGO_ENABLED=0)
+        working-directory: bridge-go
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#bridge-v}"
+          OUT="../dist-bridge"
+          mkdir -p "$OUT"
+          targets=(
+            "windows amd64 jh-bridge-windows-amd64.exe"
+            "darwin arm64 jh-bridge-darwin-arm64"
+            "darwin amd64 jh-bridge-darwin-amd64"
+            "linux amd64 jh-bridge-linux-amd64"
+            "linux arm64 jh-bridge-linux-arm64"
+          )
+          for t in "${targets[@]}"; do
+            read -r GOOS GOARCH NAME <<< "$t"
+            echo "Building $NAME..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "$OUT/$NAME" \
+              ./cmd/bridge
+          done
+          (cd "$OUT" && sha256sum jh-bridge-* > checksums.txt && cat checksums.txt)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist-bridge/* \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

@@ -191,6 +191,25 @@ describe('Firestore-compatible NoSQL storage, persistence & master isolation', (
     await store2.close();
   });
 
+  it('reopens a draft with the same action and no invented send date after restart', async () => {
+    const store = openStore({ driver: 'local', rootDir: tmpDir });
+    await seedDefaultsIfNeeded(store);
+    const repo = new JobHuntingRepo(store);
+    const app = await repo.createApplication({ source_type: 'link', source_value: 'https://example.com/c' });
+    await repo.updateApplication(app.id, { substatus: 'running' });
+    await expect(repo.updateManualStatus(app.id, 'outcome', 'rejected')).rejects.toThrow('Tunggu');
+    await repo.updateApplication(app.id, { stage: 'review', substatus: 'waiting', waiting_action: 'Review dokumen' });
+    await repo.updateManualStatus(app.id, 'outcome', 'accepted');
+    await repo.updateManualStatus(app.id, 'outcome', 'rejected');
+    await store.close();
+    const reopened = openStore({ driver: 'local', rootDir: tmpDir });
+    const next = new JobHuntingRepo(reopened);
+    expect(await next.updateManualStatus(app.id, 'ongoing')).toMatchObject({
+      stage: 'review', substatus: 'waiting', waiting_action: 'Review dokumen', applied_at: null, outcome: null,
+    });
+    await reopened.close();
+  });
+
   it('handles manual state transitions and marks interview as skipped on direct rejection', async () => {
     const store = openStore({ driver: 'local', rootDir: tmpDir });
     await seedDefaultsIfNeeded(store);
@@ -223,6 +242,13 @@ describe('Firestore-compatible NoSQL storage, persistence & master isolation', (
     expect(accepted.stage).toBe('outcome');
     expect(accepted.outcome).toBe('accepted');
     expect(accepted.interview_skipped).toBe(false);
+
+    const reopened = await repo.updateManualStatus(appA.id, 'ongoing');
+    expect(reopened).toMatchObject({ stage: 'applied', outcome: null, interview_skipped: false, applied_at: '2026-12-10' });
+    await repo.updateManualStatus(appB.id, 'outcome', 'rejected');
+    expect(await repo.updateManualStatus(appB.id, 'ongoing')).toMatchObject({
+      stage: 'interview', outcome: null, applied_at: '2026-12-11',
+    });
 
     const logsA = await repo.listActivityLogs(appA.id);
     expect(logsA.some((l) => l.message.includes('Ditolak'))).toBe(true);
@@ -279,12 +305,12 @@ describe('Firestore-compatible NoSQL storage, persistence & master isolation', (
     const wrappedB64 = `${b64.slice(0, 20)}\n  ${b64.slice(20)}\r\n`;
     expect(parseServiceAccountJson(wrappedB64)).toEqual(sampleSa);
 
-    // Firebase project config files match kane-d003c
+    // Firebase project config files match eastern-agency-t6t0w
     const appRoot = path.resolve(process.cwd());
     const rc = JSON.parse(fs.readFileSync(path.join(appRoot, '.firebaserc'), 'utf-8')) as {
       projects: { default: string };
     };
-    expect(rc.projects.default).toBe('kane-d003c');
+    expect(rc.projects.default).toBe('eastern-agency-t6t0w');
     const fbJson = JSON.parse(fs.readFileSync(path.join(appRoot, 'firebase.json'), 'utf-8')) as {
       firestore: { rules: string; indexes: string };
     };

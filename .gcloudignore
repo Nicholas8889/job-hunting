@@ -1,0 +1,41 @@
+# Keep runtime artifacts: node_modules/, dist/, dist-server/, package.json, package-lock.json, shared/
+/.git/
+/.github/
+/.gitignore
+/.vercel/
+/.env
+/.env.*
+/.firebaserc
+/firebase.json
+/firestore.rules
+/firestore.indexes.json
+/storage.rules
+/tsconfig.json
+/tsconfig.server.json
+/vite.config.ts
+/vercel.json
+
+# Root source & non-runtime directories (anchored with / so dist-server/server/ and node_modules/ stay intact!)
+/src/
+/server/
+/api/
+/bridge-go/
+/packages/
+/tests/
+/launcher/
+/scripts/
+/data/
+
+# Python / caches / build metadata
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/cache/
+node_modules/.cache/
+.cache/
+.turbo/
+/coverage/
+*.map
+*.d.ts
+*.tsbuildinfo

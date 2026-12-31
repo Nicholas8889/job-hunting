@@ -4,7 +4,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { createApp } from '../server/app.js';
 import { openStore } from '../server/db/database.js';
-import { MISSED_THRESHOLD_MS } from '../server/mail/scheduler.js';
 import * as aiEngine from '../server/ai/index.js';
 import * as pdfEngine from '../server/render/index.js';
 import type {
@@ -59,9 +58,7 @@ describe('End-to-end Acceptance Criteria (NoSQL + Auth + REQUIREMENTS.md)', () =
       store,
       aiEngine,
       pdfEngine,
-      schedulerSendMail: async () => {
-        throw new Error('Should NEVER auto-send during acceptance test!');
-      },
+
       serveStaticFiles: false,
     });
     const { app, repo } = bundle;
@@ -305,7 +302,9 @@ describe('End-to-end Acceptance Criteria (NoSQL + Auth + REQUIREMENTS.md)', () =
       });
       expect(applySelRes.status).toBe(200);
 
-      await waitFor(async () => (await repo.listDocuments(app2.id, 'cv')).length >= 3);
+      // CV persistence precedes the feedback flags and the final status update.
+      await waitFor(async () => (await repo.getApplication(app2.id))?.waiting_action === 'Review hasil revisi');
+      expect((await repo.listDocuments(app2.id, 'cv')).length).toBeGreaterThanOrEqual(3);
 
       const afterRun = (await repo.listIterateRuns(app2.id))[0];
       expect(afterRun.items.filter((i) => i.applied)).toHaveLength(1);
@@ -338,8 +337,7 @@ describe('End-to-end Acceptance Criteria (NoSQL + Auth + REQUIREMENTS.md)', () =
       expect(cvPdfRes2.status).toBe(200);
       expect(Buffer.from(await cvPdfRes2.arrayBuffer()).subarray(0, 5).toString('ascii')).toBe('%PDF-');
 
-      // Overdue scheduled email for restart missed-guard
-      const overdueAt = new Date(Date.now() - MISSED_THRESHOLD_MS - 60_000).toISOString();
+      // Legacy scheduling is retired. A draft is saved for manual use in Gmail.
       const schedRes = await app.request(`/api/applications/${app1.id}/emails/schedule`, {
         method: 'POST',
         headers: authHeaders({ 'content-type': 'application/json' }),
@@ -347,10 +345,15 @@ describe('End-to-end Acceptance Criteria (NoSQL + Auth + REQUIREMENTS.md)', () =
           to_email: 'rina@example.com',
           subject: 'Follow-up',
           body: 'Halo Rina',
-          scheduled_at: overdueAt,
+          scheduled_at: new Date().toISOString(),
         }),
       });
-      expect(schedRes.status).toBe(201);
+      expect(schedRes.status).toBe(410);
+      const draftRes = await app.request(`/api/applications/${app1.id}/followup`, {
+        method: 'PUT', headers: authHeaders({ 'content-type': 'application/json' }),
+        body: JSON.stringify({ to_email: 'rina+hr@example.com', email_subject: 'Follow-up', email_body: 'Halo Rina', linkedin_message: '' }),
+      });
+      expect(draftRes.status).toBe(200);
 
       await waitFor(async () => (await repo.listContacts(app2.id)).length === 1);
       await store.close();
@@ -363,15 +366,11 @@ describe('End-to-end Acceptance Criteria (NoSQL + Auth + REQUIREMENTS.md)', () =
           store: storeRestart,
           aiEngine,
           pdfEngine,
-          schedulerSendMail: async () => {
-            throw new Error('Must NEVER auto-send missed email on restart!');
-          },
+
           serveStaticFiles: false,
         });
 
-        const tickRes = await restartBundle.scheduler.tick();
-        expect(tickRes.missed).toHaveLength(1);
-        expect(tickRes.sent).toHaveLength(0);
+        expect(restartBundle).not.toHaveProperty('scheduler');
 
         const d1Res = await restartBundle.app.request(`/api/applications/${app1.id}`, {
           headers: authHeaders(),
@@ -380,8 +379,8 @@ describe('End-to-end Acceptance Criteria (NoSQL + Auth + REQUIREMENTS.md)', () =
         const d1 = (await d1Res.json()) as ApplicationDetailResponse;
         expect(d1.application.stage).toBe('applied');
         expect(d1.application.applied_at).toBe('2026-12-28');
-        expect(d1.scheduled_emails).toHaveLength(1);
-        expect(d1.scheduled_emails[0].status).toBe('missed');
+        expect(d1.scheduled_emails).toHaveLength(0);
+        expect(d1.follow_up_draft?.to_email).toBe('rina+hr@example.com');
         expect(d1.activity_logs.length).toBeGreaterThan(2);
 
         const d2Res = await restartBundle.app.request(`/api/applications/${app2.id}`, {

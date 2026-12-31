@@ -1,13 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Download, LogOut, RefreshCw, Save, Send, X, Zap } from 'lucide-react';
+import { Download, LogOut, RefreshCw, RotateCcw, Save, Sparkles, X, Zap } from 'lucide-react';
 import type {
   AiApiKeys,
   AiCli,
   AiDiscoveryResult,
   AiStage,
+  AiStageConfig,
   AppSettings,
+  ChatGptImportResult,
   FullPortfolioData,
   MasterDocuments,
+  MasterOnboardingState,
   TailoredCv,
 } from '@shared/types';
 import { DEFAULT_VERCEL_AI_STAGES } from '@shared/schemas';
@@ -21,11 +24,19 @@ import { api } from '../lib/api';
 import { triggerDownload } from '../lib/format';
 import { CvEditor } from './editors/CvEditor';
 import { PortfolioEditor } from './editors/PortfolioEditor';
+import { ChatGptSyncPanel } from './onboarding/ChatGptSyncPanel';
+import { CompanionPanel } from './companion/CompanionPanel';
+import type { AgentDevicePublic } from '@shared/types';
 
-type SettingsTab = 'master' | 'ai' | 'preferences';
+type SettingsTab = 'master' | 'ai' | 'companion' | 'preferences';
 type MasterSubTab = 'cv' | 'portfolio' | 'fact_bank';
 
 const AI_STAGE_LABELS: { key: AiStage; label: string; desc: string }[] = [
+  {
+    key: 'master_synthesis',
+    label: 'Sintesis Master Onboarding',
+    desc: 'Menggabungkan CV, Portfolio, dan LinkedIn awal menjadi draft Master CV, Fact Bank, dan Portfolio.',
+  },
   {
     key: 'extract_research',
     label: 'Ekstraksi & riset perusahaan',
@@ -58,14 +69,24 @@ const AI_STAGE_LABELS: { key: AiStage; label: string; desc: string }[] = [
   },
 ];
 
+function getStageConfig(settings: AppSettings, stage: AiStage): AiStageConfig {
+  return settings.ai_stages[stage] ?? settings.ai_stages.write_docs;
+}
+
 interface SettingsViewProps {
   initialSettings: AppSettings | null;
   initialDiscovery: AiDiscoveryResult | null;
   username?: string | null;
-  onLogout: () => Promise<void>;
+  onLogout?: () => Promise<void>;
   onClose: () => void;
   onSettingsSaved: (next: AppSettings) => void;
   onDiscoveryRefreshed: (next: AiDiscoveryResult) => void;
+  onOpenOnboarding?: (nextState?: MasterOnboardingState) => void;
+  companionDevices?: AgentDevicePublic[];
+  companionLoading?: boolean;
+  onRefreshCompanion?: () => Promise<void>;
+  onRevokeCompanion?: (deviceId: string) => Promise<void>;
+  onOpenPairCode?: (code: string) => void;
   onNotify: (message: string, kind?: 'info' | 'success' | 'error') => void;
 }
 
@@ -77,10 +98,18 @@ export function SettingsView({
   onClose,
   onSettingsSaved,
   onDiscoveryRefreshed,
+  onOpenOnboarding,
+  companionDevices,
+  companionLoading,
+  onRefreshCompanion,
+  onRevokeCompanion,
+  onOpenPairCode,
   onNotify,
 }: SettingsViewProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>('master');
   const [masterSubTab, setMasterSubTab] = useState<MasterSubTab>('cv');
+  const [showChatGptSync, setShowChatGptSync] = useState(false);
+  const [reopeningOnboarding, setReopeningOnboarding] = useState(false);
 
   const [master, setMaster] = useState<MasterDocuments | null>(null);
   const [cvDraft, setCvDraft] = useState<TailoredCv | null>(null);
@@ -92,9 +121,23 @@ export function SettingsView({
   const [settingsDraft, setSettingsDraft] = useState<AppSettings | null>(initialSettings);
   const [discovery, setDiscovery] = useState<AiDiscoveryResult | null>(initialDiscovery);
   const [refreshingDiscovery, setRefreshingDiscovery] = useState(false);
-  const [testingSmtp, setTestingSmtp] = useState(false);
-  const [smtpTestResult, setSmtpTestResult] = useState<{ ok: boolean; message: string } | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const reloadMaster = async (showSpinner = false) => {
+    if (showSpinner) setMasterLoading(true);
+    try {
+      const data = await api.getMaster();
+      setMaster(data);
+      setCvDraft(structuredClone(data.master_cv));
+      setPortfolioDraft(structuredClone(data.master_portfolio));
+      setFactBankDraft(data.master_fact_bank);
+      setMasterDirty(false);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Gagal memuat dokumen Master.', 'error');
+    } finally {
+      setMasterLoading(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -162,7 +205,6 @@ export function SettingsView({
       const updated = await api.updateSettings({
         writing_style: settingsDraft.writing_style,
         contact_preferences: settingsDraft.contact_preferences,
-        smtp: settingsDraft.smtp,
         ai_stages: settingsDraft.ai_stages,
         ai_api_keys: settingsDraft.ai_api_keys,
       });
@@ -184,20 +226,28 @@ export function SettingsView({
     }
   };
 
-  const handleTestSmtp = async () => {
-    if (!settingsDraft) return;
-    setTestingSmtp(true);
-    setSmtpTestResult(null);
+  const handleChatGptApplied = async (applied: ChatGptImportResult) => {
+    if (applied.bundle) {
+      setCvDraft(structuredClone(applied.bundle.master_cv));
+      setPortfolioDraft(structuredClone(applied.bundle.master_portfolio));
+      setFactBankDraft(applied.bundle.master_fact_bank);
+      setMasterDirty(false);
+    }
+    await reloadMaster(false);
+    setShowChatGptSync(false);
+  };
+
+  const handleReopenOnboarding = async () => {
+    setReopeningOnboarding(true);
     try {
-      const res = await api.testSmtp(settingsDraft.smtp);
-      setSmtpTestResult(res);
-      onNotify(res.message, res.ok ? 'success' : 'error');
+      const res = await api.reopenOnboarding();
+      onNotify('Membuka ulang wizard pembangunan Master…', 'info');
+      onClose();
+      onOpenOnboarding?.(res.state);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Koneksi SMTP gagal.';
-      setSmtpTestResult({ ok: false, message: msg });
-      onNotify(msg, 'error');
+      onNotify(err instanceof Error ? err.message : 'Gagal membuka ulang onboarding.', 'error');
     } finally {
-      setTestingSmtp(false);
+      setReopeningOnboarding(false);
     }
   };
 
@@ -209,9 +259,9 @@ export function SettingsView({
       cliInfo?.models.find((m) => m.is_default) ??
       cliInfo?.models.find((m) => m.available) ??
       cliInfo?.models[0];
+    const currentCfg = getStageConfig(settingsDraft, stage);
     const nextModel =
-      model ??
-      (chosen ? pickPreferredModelValue(chosen) : settingsDraft.ai_stages[stage].model);
+      model ?? (chosen ? pickPreferredModelValue(chosen) : currentCfg.model);
     setSettingsDraft({
       ...settingsDraft,
       ai_stages: {
@@ -243,7 +293,7 @@ export function SettingsView({
       ...settingsDraft,
       ai_stages: { ...DEFAULT_VERCEL_AI_STAGES },
     });
-    onNotify('Semua 6 tahap diubah ke Vercel AI Gateway. Klik Simpan Pengaturan untuk menyimpan.', 'info');
+    onNotify('Semua tahap diubah ke Vercel AI Gateway. Klik Simpan Pengaturan untuk menyimpan.', 'info');
   };
 
   return (
@@ -263,7 +313,7 @@ export function SettingsView({
               Settings
             </h2>
             <p style={{ margin: '2px 0 0', fontSize: 12.5, color: 'var(--ink-muted)' }}>
-              Master dokumen, pilihan CLI/Model per tahap, dan preferensi pengiriman email lokal.
+              Master dokumen, pilihan CLI/Model per tahap, dan preferensi kontak.
             </p>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -272,9 +322,11 @@ export function SettingsView({
                 {username}
               </span>
             )}
-            <button type="button" className="btn-secondary btn-sm" onClick={onLogout}>
-              <LogOut size={13} /> Keluar
-            </button>
+            {onLogout && (
+              <button type="button" className="btn-secondary btn-sm" onClick={onLogout}>
+                <LogOut size={13} /> Keluar
+              </button>
+            )}
             <button type="button" className="btn-ghost btn-sm" onClick={onClose} aria-label="Tutup settings">
               <X size={18} />
             </button>
@@ -287,6 +339,9 @@ export function SettingsView({
             [
               { key: 'master', label: 'Master' },
               { key: 'ai', label: 'AI' },
+              ...(onRefreshCompanion && onRevokeCompanion
+                ? [{ key: 'companion' as SettingsTab, label: 'Companion' }]
+                : []),
               { key: 'preferences', label: 'Preferensi' },
             ] as { key: SettingsTab; label: string }[]
           ).map((tab) => (
@@ -346,6 +401,22 @@ export function SettingsView({
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button
                     type="button"
+                    className={`btn-secondary btn-sm ${showChatGptSync ? 'btn-active-blue' : ''}`}
+                    onClick={() => setShowChatGptSync((v) => !v)}
+                  >
+                    <Sparkles size={13} /> Edit via ChatGPT
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    disabled={reopeningOnboarding}
+                    onClick={handleReopenOnboarding}
+                  >
+                    <RotateCcw size={13} />{' '}
+                    {reopeningOnboarding ? 'Membuka…' : 'Bangun ulang Master'}
+                  </button>
+                  <button
+                    type="button"
                     className="btn-secondary btn-sm"
                     onClick={() => triggerDownload(api.masterCvPdfUrl())}
                   >
@@ -360,6 +431,16 @@ export function SettingsView({
                   </button>
                 </div>
               </div>
+
+              {showChatGptSync && (
+                <ChatGptSyncPanel
+                  source="master"
+                  target="master"
+                  compact
+                  onApplied={handleChatGptApplied}
+                  onNotify={onNotify}
+                />
+              )}
 
               {masterLoading || !master ? (
                 <div style={{ color: 'var(--ink-muted)', fontSize: 13 }}>Memuat Master dokumen…</div>
@@ -524,7 +605,7 @@ export function SettingsView({
                 </div>
               )}
 
-              {/* 6-Stage Table */}
+              {/* 7-Stage Table */}
               <div className="section-box">
                 <table style={{ width: '100%', borderCollapse: 'collapse' }}>
                   <thead>
@@ -536,7 +617,7 @@ export function SettingsView({
                   </thead>
                   <tbody>
                     {AI_STAGE_LABELS.map((stage, idx) => {
-                      const cfg = settingsDraft.ai_stages[stage.key];
+                      const cfg = getStageConfig(settingsDraft, stage.key);
                       const cliInfo = discovery?.clis.find((c) => c.cli === cfg.cli);
                       const models = cliInfo?.models ?? [];
                       const matchesCurrent = models.some(
@@ -635,111 +716,20 @@ export function SettingsView({
                 </div>
               </div>
 
-              <div className="section-box">
-                <div className="section-box-header">
-                  <span className="section-box-title">Akun Email Pengiriman (Gmail SMTP + App Password)</span>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    disabled={testingSmtp}
-                    onClick={handleTestSmtp}
-                  >
-                    <Send size={12} /> {testingSmtp ? 'Menguji…' : 'Test koneksi'}
-                  </button>
-                </div>
-                <div className="section-box-body" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-                  <p style={{ margin: 0, fontSize: 12, color: 'var(--ink-muted)' }}>
-                    Disimpan lokal di komputer Anda hanya untuk email yang Anda jadwalkan sendiri.
-                    AI tidak pernah diberi akses ke kredensial maupun fungsi kirim email.
-                  </p>
-                  <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                    <div>
-                      <label className="field-label">Alamat Gmail</label>
-                      <input
-                        type="email"
-                        className="field-input"
-                        placeholder="nama@gmail.com"
-                        value={settingsDraft.smtp.user}
-                        onChange={(e) =>
-                          setSettingsDraft({
-                            ...settingsDraft,
-                            smtp: { ...settingsDraft.smtp, user: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Nama Pengirim</label>
-                      <input
-                        className="field-input"
-                        value={settingsDraft.smtp.from_name}
-                        onChange={(e) =>
-                          setSettingsDraft({
-                            ...settingsDraft,
-                            smtp: { ...settingsDraft.smtp, from_name: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div>
-                      <label className="field-label">Gmail App Password</label>
-                      <input
-                        type="password"
-                        className="field-input font-mono-meta"
-                        placeholder="xxxx xxxx xxxx xxxx"
-                        value={settingsDraft.smtp.app_password}
-                        onChange={(e) =>
-                          setSettingsDraft({
-                            ...settingsDraft,
-                            smtp: { ...settingsDraft.smtp, app_password: e.target.value },
-                          })
-                        }
-                      />
-                    </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 90px', gap: 8 }}>
-                      <div>
-                        <label className="field-label">SMTP Host</label>
-                        <input
-                          className="field-input font-mono-meta"
-                          value={settingsDraft.smtp.host}
-                          onChange={(e) =>
-                            setSettingsDraft({
-                              ...settingsDraft,
-                              smtp: { ...settingsDraft.smtp, host: e.target.value },
-                            })
-                          }
-                        />
-                      </div>
-                      <div>
-                        <label className="field-label">Port</label>
-                        <input
-                          type="number"
-                          className="field-input font-mono-meta"
-                          value={settingsDraft.smtp.port}
-                          onChange={(e) =>
-                            setSettingsDraft({
-                              ...settingsDraft,
-                              smtp: {
-                                ...settingsDraft.smtp,
-                                port: Number(e.target.value) || 465,
-                              },
-                            })
-                          }
-                        />
-                      </div>
-                    </div>
-                  </div>
-                  {smtpTestResult && (
-                    <div
-                      className={`banner ${smtpTestResult.ok ? 'banner-success' : 'banner-error'}`}
-                      style={{ fontSize: 12.5 }}
-                    >
-                      {smtpTestResult.message}
-                    </div>
-                  )}
-                </div>
-              </div>
             </div>
+          )}
+          {activeTab === 'companion' && onRefreshCompanion && onRevokeCompanion && (
+            <CompanionPanel
+              devices={companionDevices ?? []}
+              loading={Boolean(companionLoading)}
+              onRefresh={onRefreshCompanion}
+              onRevoke={onRevokeCompanion}
+              onOpenManualCode={(code) => {
+                onClose();
+                onOpenPairCode?.(code);
+              }}
+              onNotify={onNotify}
+            />
           )}
         </div>
 
@@ -756,7 +746,7 @@ export function SettingsView({
             >
               <Save size={14} /> {saving ? 'Menyimpan…' : 'Simpan Master'}
             </button>
-          ) : (
+          ) : activeTab === 'companion' ? null : (
             <button
               type="button"
               className="btn-primary"
